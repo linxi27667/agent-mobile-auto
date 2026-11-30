@@ -34,7 +34,9 @@
 | **模糊超时保护 (`NEEDS_REVIEW`)** | 写操作 POST 响应丢失/超时不盲目重放，返回 `NEEDS_REVIEW` 并强制重新 `observe` 核实状态 |
 | **Android 毫秒级热态 + 微信/OEM 穿透 + IME 零破坏** | 默认 `uiautomator2` 常驻 RPC + `waitForIdleTimeout=0` 缓存，自动解析 `adbutils` 内置 `adb`（免配 PATH）；遇微信/OriginOS 等拦截 `u2` 截图或点击时自动无缝降级至 ADB `screencap`/`input`；三级 Unicode 输入链路（`AdbKeyboard` → `focused.set_text` → 剪贴板 + `KEYCODE_PASTE`），穿透无障碍屏蔽应用并在 `try/finally` 中 100% 还原原输入法 |
 | **iOS Loopback 安全边界** | WDA 强制仅限 `127.0.0.1` / `localhost`，执行端口-UDID-iOS 版本 fail-closed 归属校验与 7 天免费签名到期预警，`back()` 显式返回 `UNSUPPORTED_ACTION` |
-| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话执行多步流水线（支持 `@latest:e01`）；内置零依赖 stdio MCP Server（14 个 `mobile_*` 工具） |
+| **语义定位器 + App `learnings/` + Code-First `exec`（v0.2 ego-lite 范式）** | 支持 `role:Button[name="微信"]`、`text~="Wi-Fi"`、`id:search_bar >> nth=0`；按 App 包名自动加载 `learnings/` 避坑经验（如微信自动切 Socket+剪贴板快路径）；`agent-mobile exec` 单会话执行带 `if/for` 分支的受控 Python 片段，把 8 轮交互压成 1 轮 |
+| **归一化坐标 + 画面感知哈希 Diff + Deep-Link** | 支持 `--rx / --ry`（`0.0–1.0`）跨分辨率通吃、Pillow 64-bit dHash 动作后验画面变化（`--verify-frame-change`），以及 `open-url` Deep-Link / Android Intent 直达内页 |
+| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`）；内置零依赖 stdio MCP Server（17 个 `mobile_*` 工具） |
 
 ---
 
@@ -103,8 +105,25 @@ uv run agent-mobile find --platform android --device <SERIAL> --text "Wi-Fi" -i
 # 6. 生成 Set-of-Mark (SoM) 编号标注截图（自动压缩至 720px 宽）
 uv run agent-mobile screenshot --platform android --device <SERIAL> --som --max-width 720 --out screen_som.png
 
-# 7. 使用强绑定 Scoped Ref 执行点击（自动做 Pre-Tap 实时新鲜度校验）
-uv run agent-mobile tap @snap-1-0001:e03 --platform android --device <SERIAL>
+# 7. 使用语义定位器、强绑定 Scoped Ref 或归一化相对坐标点击（可附加 --verify-frame-change 画面 Diff）
+uv run agent-mobile tap 'role:Button[name="Wi-Fi"]' --platform android --device <SERIAL>
+uv run agent-mobile tap '@snap-1-0001:e03' --platform android --device <SERIAL>
+uv run agent-mobile tap --rx 0.83 --ry 0.078 --verify-frame-change --platform android --device <SERIAL>
+
+# 8. Code-First Runner：单会话内执行带条件分支的 Python 流程（1 轮搞定复杂分支）
+uv run agent-mobile exec --platform android --device <SERIAL> --code "
+mobile.launch('com.tencent.mm')
+mobile.sleep(0.8)
+snap = mobile.observe()
+if snap.foreground_app == 'com.vivo.doubleinstance':
+    mobile.tap('id:main', refresh=False)
+result = {'app': snap.foreground_app}
+"
+
+# 9. Deep-Link / Android Intent 直达与 App learnings 知识库
+uv run agent-mobile open-url --url android.settings.WIFI_SETTINGS --platform android --device <SERIAL>
+uv run agent-mobile learnings list
+uv run agent-mobile learnings show com.tencent.mm
 
 # 8. 等待某个文本或应用出现（支持 --gone 等待消失）
 uv run agent-mobile wait --platform android --device <SERIAL> --text "已连接" --timeout 10
@@ -155,14 +174,14 @@ echo '[
 }
 ```
 
-### 暴露的 MCP 工具（14 个）
+### 暴露的 MCP 工具（17 个）
 
 | 类别 | 工具名 | 说明 |
 | :--- | :--- | :--- |
-| 发现与体检 | `mobile_devices`, `mobile_doctor` | 列举设备、健康检查、能力矩阵与租约状态 |
+| 发现与体检 | `mobile_devices`, `mobile_doctor`, `mobile_learnings` | 列举设备、健康检查、能力矩阵与 App `learnings/` 知识库 |
 | 观察与视觉 | `mobile_observe`, `mobile_find`, `mobile_wait`, `mobile_screenshot` | L1/L2 快照、语义查找、轮询等待、原始/SoM 标注截图（直接返回 `image` content block） |
-| 交互动作 | `mobile_tap`, `mobile_long_press`, `mobile_swipe`, `mobile_type`, `mobile_press_key` | 强绑定 ref 点击/长按、滑动、Unicode 输入（保 IME）、按键 |
-| 应用与协同 | `mobile_app`, `mobile_lease`, `mobile_batch` | 应用启停/列表、人工接管锁与隔离恢复、单会话多步批处理 |
+| 交互动作 | `mobile_tap`, `mobile_long_press`, `mobile_swipe`, `mobile_type`, `mobile_press_key` | 支持语义定位器 / `@snap:ref` / 归一化坐标 `(rx, ry)` + 画面 dHash 核验、滑动、Unicode 三级输入、按键 |
+| 应用与编排 | `mobile_app`, `mobile_open_url`, `mobile_lease`, `mobile_batch`, `mobile_exec` | 应用启停/列表、Deep-Link 直达、人工接管锁与隔离恢复、`batch` 流水线与 Code-First `exec` 运行器 |
 
 ### 给 AI Agent 的内置 Skill
 

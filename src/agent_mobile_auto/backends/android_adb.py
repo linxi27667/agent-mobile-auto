@@ -124,6 +124,17 @@ class AndroidAdbBackend:
     def stop_app(self, package: str) -> None:
         self.shell(["am", "force-stop", package])
 
+    def open_url(self, uri: str, *, package: str | None = None) -> None:
+        clean = uri.strip()
+        cmd = (
+            ["am", "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", clean]
+            if "://" in clean
+            else ["am", "start", "--user", "0", "-a", clean]
+        )
+        if package:
+            cmd.extend(["-p", package.strip()])
+        self.shell(cmd)
+
     def list_apps(self) -> list[dict[str, Any]]:
         out = self.shell(["pm", "list", "packages"])
         pkgs = sorted(

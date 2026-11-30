@@ -22,6 +22,12 @@ from agent_mobile_auto.engine import (
     save_tracker,
 )
 from agent_mobile_auto.errors import InvalidArgsError, LeaseError, MobileAutoError
+from agent_mobile_auto.learnings import (
+    AppLearning,
+    list_app_learnings,
+    load_app_learning,
+    save_app_learning,
+)
 from agent_mobile_auto.lease import (
     DeviceLease,
     clear_manual_mode,
@@ -29,9 +35,11 @@ from agent_mobile_auto.lease import (
     recover_device,
     set_manual_mode,
 )
+from agent_mobile_auto.locators import is_semantic_locator
 from agent_mobile_auto.mcp_server import MobileMcpServer
 from agent_mobile_auto.paths import default_state_path
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
+from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 
 
@@ -89,8 +97,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_obs.add_argument("-i", "--interactive", action="store_true", help="Only render interactive elements")
     p_obs.add_argument("--raw", action="store_true", help="Print rendered snapshot text without JSON envelope")
 
-    p_find = sub.add_parser("find", help="Search UI elements by text, role, or resource-id")
+    p_find = sub.add_parser("find", help="Search UI elements by semantic locator, text, role, or resource-id")
     _add_device_args(p_find)
+    p_find.add_argument("locator", nargs="?", default=None, help="Optional semantic locator e.g. role:Button[name='OK']")
     p_find.add_argument("--text", default=None)
     p_find.add_argument("--exact", action="store_true")
     p_find.add_argument("--role", default=None)
@@ -117,17 +126,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_shot.add_argument("--max-width", type=int, default=None, help="Resize image width to reduce vision tokens")
     p_shot.add_argument("--format", choices=["PNG", "JPEG", "WEBP"], default="PNG")
 
-    p_tap = sub.add_parser("tap", help="Tap a scoped ref ('@snap-1-0001:e03') or coordinate")
+    p_tap = sub.add_parser("tap", help="Tap a semantic locator, scoped ref, or pixel/relative coordinate")
     _add_device_args(p_tap)
-    p_tap.add_argument("target", nargs="?", default=None, help="Optional positional scoped ref '@snap-1-0001:e03'")
+    p_tap.add_argument("target", nargs="?", default=None, help="Semantic locator ('role:Button[name=\"OK\"]') or scoped ref ('@snap-1-0001:e03')")
     p_tap.add_argument("--ref", default=None)
     p_tap.add_argument("--snapshot-id", default=None)
     p_tap.add_argument("--x", type=int, default=None)
     p_tap.add_argument("--y", type=int, default=None)
+    p_tap.add_argument("--rx", type=float, default=None, help="Normalized X coordinate in [0.0, 1.0]")
+    p_tap.add_argument("--ry", type=float, default=None, help="Normalized Y coordinate in [0.0, 1.0]")
+    p_tap.add_argument("--verify-frame-change", action="store_true", help="Compare dHash before/after tap")
 
-    p_lp = sub.add_parser("long-press", help="Long-press a scoped element ref")
+    p_lp = sub.add_parser("long-press", help="Long-press a semantic locator or scoped element ref")
     _add_device_args(p_lp)
-    p_lp.add_argument("target", nargs="?", default=None, help="Optional positional scoped ref")
+    p_lp.add_argument("target", nargs="?", default=None, help="Semantic locator or scoped ref")
     p_lp.add_argument("--ref", default=None)
     p_lp.add_argument("--snapshot-id", default=None)
     p_lp.add_argument("--duration-ms", type=int, default=800)
@@ -156,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_device_args(p_stop)
     p_stop.add_argument("--app", required=True)
 
+    p_url = sub.add_parser("open-url", help="Open a Deep-Link URI or Android intent action directly")
+    _add_device_args(p_url)
+    p_url.add_argument("--url", required=True, help="URI (https://..., weixin://...) or Android intent action")
+    p_url.add_argument("--app", default=None, help="Optional target Android package")
+
     p_apps = sub.add_parser("apps", help="List installed applications")
     _add_device_args(p_apps)
 
@@ -170,6 +187,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--stdin", action="store_true", help="Read batch JSON steps from stdin")
     p_batch.add_argument("--file", type=Path, default=None, help="Read batch JSON steps from file")
     p_batch.add_argument("--continue-on-error", action="store_true")
+
+    p_exec = sub.add_parser("exec", help="Code-First runner: execute conditional Python workflow in one session")
+    _add_device_args(p_exec)
+    p_exec.add_argument("--code", default=None, help="Inline Python snippet using the injected 'mobile' facade")
+    p_exec.add_argument("--file", type=Path, default=None, help="Read Python workflow snippet from file")
+    p_exec.add_argument("--stdin", action="store_true", help="Read Python workflow snippet from stdin")
+
+    p_learn = sub.add_parser("learnings", help="Inspect or save structured per-app learnings profiles")
+    learn_sub = p_learn.add_subparsers(dest="learn_cmd", required=True)
+    learn_sub.add_parser("list", help="List all built-in and user app learnings")
+    p_lshow = learn_sub.add_parser("show", help="Show learning profile for a specific package / bundle ID")
+    p_lshow.add_argument("app_id")
+    p_lsave = learn_sub.add_parser("save", help="Save an AppLearning JSON profile from --stdin or --file")
+    p_lsave.add_argument("--stdin", action="store_true")
+    p_lsave.add_argument("--file", type=Path, default=None)
 
     p_lease = sub.add_parser("lease", help="Inspect or manage exclusive device lease / manual takeover")
     p_lease.add_argument("--platform", required=True, choices=["android", "ios"])
@@ -236,6 +268,31 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "skill":
         print(_load_builtin_skill())
         return 0
+
+    if cmd == "learnings":
+        try:
+            if args.learn_cmd == "list":
+                items = list_app_learnings()
+                _emit(Envelope.success("learnings.list", {"count": len(items), "items": [i.to_dict() for i in items]}))
+                return 0
+            if args.learn_cmd == "show":
+                item = load_app_learning(args.app_id)
+                if item is None:
+                    raise InvalidArgsError(f"No learning profile found for {args.app_id!r}")
+                _emit(Envelope.success("learnings.show", item.to_dict()))
+                return 0
+            raw = args.file.read_text(encoding="utf-8") if args.file else (sys.stdin.read() if args.stdin else "")
+            if not raw.strip():
+                raise InvalidArgsError("learnings save requires --stdin or --file")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not parsed.get("app_id"):
+                raise InvalidArgsError("AppLearning JSON must be an object containing 'app_id'")
+            saved = save_app_learning(AppLearning.from_dict(parsed))
+            _emit(Envelope.success("learnings.save", {"path": str(saved), "app_id": parsed["app_id"]}))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("learnings", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
     if cmd == "mcp":
         server = MobileMcpServer(lock_dir=args.lock_dir, state_dir=args.state_dir)
@@ -339,14 +396,17 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "find":
         try:
             adapter.connect()
-            snap, matches = adapter.find(
-                text=args.text,
-                exact=args.exact,
-                role=args.role,
-                resource_id=args.resource_id,
-                interactive_only=args.interactive,
-                refresh=not args.no_refresh,
-            )
+            if args.locator and is_semantic_locator(args.locator):
+                snap, matches = adapter.find_locator(args.locator, refresh=not args.no_refresh)
+            else:
+                snap, matches = adapter.find(
+                    text=args.text or args.locator,
+                    exact=args.exact,
+                    role=args.role,
+                    resource_id=args.resource_id,
+                    interactive_only=args.interactive,
+                    refresh=not args.no_refresh,
+                )
             save_tracker(state_path, adapter.tracker)
             _emit(
                 Envelope.success(
@@ -493,23 +553,47 @@ def main(argv: list[str] | None = None) -> int:
             _emit(Envelope.success("batch", res_dict))
             return 0 if res_dict.get("ok") else 1
 
+        if cmd == "exec":
+            if args.file is not None:
+                snippet = args.file.read_text(encoding="utf-8")
+            elif args.stdin:
+                snippet = sys.stdin.read()
+            elif args.code:
+                snippet = args.code
+            else:
+                raise InvalidArgsError("exec requires --code, --file, or --stdin")
+            res_dict = run_code(adapter, snippet)
+            save_tracker(state_path, adapter.tracker)
+            _emit(Envelope.success("exec", res_dict))
+            return 0 if res_dict.get("ok") else 1
+
         if cmd == "tap":
+            before_png = adapter.screenshot() if args.verify_frame_change else None
             raw_ref = args.ref or args.target
-            if raw_ref:
+            if raw_ref and is_semantic_locator(raw_ref):
+                res = adapter.tap_locator(raw_ref, refresh=True)
+            elif raw_ref:
                 snap_id, ref_id = parse_scoped_ref(raw_ref, args.snapshot_id)
                 res = adapter.tap(ref_id, snap_id)
+            elif args.rx is not None and args.ry is not None:
+                res = adapter.tap_rel(args.rx, args.ry, args.snapshot_id)
             elif args.x is not None and args.y is not None:
                 if not args.snapshot_id:
                     raise InvalidArgsError("tap --x --y requires --snapshot-id")
                 res = adapter.tap_xy(args.x, args.y, args.snapshot_id)
             else:
-                raise InvalidArgsError("tap requires a scoped ref or (--x, --y, --snapshot-id)")
+                raise InvalidArgsError("tap requires a semantic locator, scoped ref, (--rx,--ry), or (--x,--y,--snapshot-id)")
+            if before_png is not None:
+                res.detail["frame_diff"] = adapter.verify_frame_change(before_png)
         elif cmd == "long-press":
             raw_ref = args.ref or args.target
             if not raw_ref:
-                raise InvalidArgsError("long-press requires a scoped ref")
-            snap_id, ref_id = parse_scoped_ref(raw_ref, args.snapshot_id)
-            res = adapter.long_press(ref_id, snap_id, duration_ms=args.duration_ms)
+                raise InvalidArgsError("long-press requires a semantic locator or scoped ref")
+            if is_semantic_locator(raw_ref):
+                res = adapter.long_press_locator(raw_ref, duration_ms=args.duration_ms, refresh=True)
+            else:
+                snap_id, ref_id = parse_scoped_ref(raw_ref, args.snapshot_id)
+                res = adapter.long_press(ref_id, snap_id, duration_ms=args.duration_ms)
         elif cmd == "swipe":
             res = adapter.swipe(args.direction, distance=args.distance, duration_ms=args.duration_ms)
         elif cmd == "type":
@@ -523,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
             res = adapter.launch_app(args.app)
         elif cmd == "stop":
             res = adapter.stop_app(args.app)
+        elif cmd == "open-url":
+            res = adapter.open_url(args.url, app_id=args.app)
         elif cmd == "home":
             res = adapter.home()
         elif cmd == "back":

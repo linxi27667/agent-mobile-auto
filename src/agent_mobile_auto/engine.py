@@ -12,6 +12,7 @@ from typing import Any
 from agent_mobile_auto.adapters import AndroidAdapter, AndroidDriverMode, IosAdapter
 from agent_mobile_auto.backends.ios_device import IosDeviceBackend, IosDeviceError
 from agent_mobile_auto.errors import InvalidArgsError, StaleSnapshotError
+from agent_mobile_auto.locators import is_semantic_locator
 from agent_mobile_auto.paths import resolve_adb_exe
 from agent_mobile_auto.protocol import parse_scoped_ref
 from agent_mobile_auto.snapshot import SnapshotTracker
@@ -20,6 +21,7 @@ MUTATING_BATCH_ACTIONS = frozenset(
     {
         "tap",
         "tap_xy",
+        "tap_rel",
         "long_press",
         "swipe",
         "type",
@@ -29,6 +31,7 @@ MUTATING_BATCH_ACTIONS = frozenset(
         "launch_app",
         "stop",
         "stop_app",
+        "open_url",
         "home",
         "back",
     }
@@ -224,7 +227,12 @@ def execute_batch(
 
         t0 = time.perf_counter()
         try:
+            verify_frame = bool(step.get("verify_frame_change", False))
+            before_png = adapter.screenshot() if verify_frame else None
             out = _run_single_batch_step(adapter, action, step)
+            if verify_frame and before_png is not None:
+                threshold = int(step.get("frame_threshold", 3))
+                out["frame_diff"] = adapter.verify_frame_change(before_png, threshold=threshold)
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             step_ok = bool(out.get("ok", True))
             results.append({"index": idx, "action": action, "ok": step_ok, "ms": ms, "result": out})
@@ -284,14 +292,20 @@ def _run_single_batch_step(
         }
 
     if action == "find":
-        snap, matches = adapter.find(
-            text=step.get("text"),
-            exact=bool(step.get("exact", False)),
-            role=step.get("role"),
-            resource_id=step.get("resource_id"),
-            interactive_only=bool(step.get("interactive_only", False)),
-            refresh=bool(step.get("refresh", False)),
-        )
+        if step.get("locator"):
+            snap, matches = adapter.find_locator(
+                str(step["locator"]),
+                refresh=bool(step.get("refresh", False)),
+            )
+        else:
+            snap, matches = adapter.find(
+                text=step.get("text"),
+                exact=bool(step.get("exact", False)),
+                role=step.get("role"),
+                resource_id=step.get("resource_id"),
+                interactive_only=bool(step.get("interactive_only", False)),
+                refresh=bool(step.get("refresh", False)),
+            )
         return {
             "ok": True,
             "snapshot_id": snap.snapshot_id,
@@ -319,9 +333,16 @@ def _run_single_batch_step(
         }
 
     if action == "tap":
+        if step.get("locator"):
+            return adapter.tap_locator(
+                str(step["locator"]),
+                refresh=bool(step.get("refresh", True)),
+            ).to_dict()
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
         if step.get("ref"):
             raw_ref = str(step["ref"])
+            if is_semantic_locator(raw_ref):
+                return adapter.tap_locator(raw_ref, refresh=bool(step.get("refresh", True))).to_dict()
             if raw_ref.lower().startswith("latest:") or raw_ref.lower().startswith("@latest:"):
                 ref_only = raw_ref.split(":", 1)[1]
                 snap_id = _resolve_batch_snapshot_id(adapter, "latest")
@@ -330,11 +351,23 @@ def _run_single_batch_step(
             else:
                 snap_id, ref_id = parse_scoped_ref(raw_ref, explicit_snap)
             return adapter.tap(ref_id, snap_id).to_dict()
+        if step.get("rx") is not None and step.get("ry") is not None:
+            return adapter.tap_rel(float(step["rx"]), float(step["ry"]), explicit_snap).to_dict()
         if step.get("x") is not None and step.get("y") is not None:
             if not explicit_snap:
                 raise InvalidArgsError("batch tap with x/y requires snapshot_id (or 'latest')")
             return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
-        raise InvalidArgsError("batch tap requires 'ref' or ('x' and 'y')")
+        raise InvalidArgsError("batch tap requires 'locator', 'ref', ('rx','ry'), or ('x','y')")
+
+    if action == "tap_rel":
+        explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
+        orig_verify = adapter.verify_before_tap
+        if step.get("verify") is False:
+            adapter.verify_before_tap = False
+        try:
+            return adapter.tap_rel(float(step["rx"]), float(step["ry"]), explicit_snap).to_dict()
+        finally:
+            adapter.verify_before_tap = orig_verify
 
     if action == "tap_xy":
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
@@ -379,6 +412,9 @@ def _run_single_batch_step(
 
     if action in {"stop", "stop_app"}:
         return adapter.stop_app(str(step["app"])).to_dict()
+
+    if action == "open_url":
+        return adapter.open_url(str(step["url"]), app_id=step.get("app")).to_dict()
 
     if action == "home":
         return adapter.home().to_dict()

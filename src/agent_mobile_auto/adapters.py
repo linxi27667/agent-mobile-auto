@@ -14,13 +14,16 @@ from agent_mobile_auto.backends.ios_device import IosDeviceBackend
 from agent_mobile_auto.backends.ios_wda import IosWdaBackend, IosWdaError, verify_port_owner
 from agent_mobile_auto.errors import (
     ElementNotFoundError,
+    InvalidArgsError,
     PortOwnershipError,
     StaleSnapshotError,
     UncertainActionError,
     UnsupportedActionError,
     WaitTimeoutError,
 )
+from agent_mobile_auto.learnings import AppLearning, load_app_learning
 from agent_mobile_auto.lease import read_device_epoch
+from agent_mobile_auto.locators import resolve_locator, resolve_unique_locator
 from agent_mobile_auto.protocol import ActionResult, ObserveMode, SwipeDirection
 from agent_mobile_auto.snapshot import (
     SnapshotTracker,
@@ -29,7 +32,7 @@ from agent_mobile_auto.snapshot import (
     parse_ui_xml,
     verify_element_still_valid,
 )
-from agent_mobile_auto.som import ImageFormat, render_som_overlay
+from agent_mobile_auto.som import ImageFormat, compare_frames, render_som_overlay
 
 AndroidDriverMode = Literal["u2", "adb"]
 
@@ -105,6 +108,87 @@ class _BaseAdapter:
 
     def screenshot(self) -> bytes:
         raise NotImplementedError
+
+    def tap(self, ref: str, snapshot_id: str) -> ActionResult:
+        raise NotImplementedError
+
+    def long_press(self, ref: str, snapshot_id: str, duration_ms: int = 800) -> ActionResult:
+        raise NotImplementedError
+
+    def tap_xy(self, x: int, y: int, snapshot_id: str) -> ActionResult:
+        raise NotImplementedError
+
+    def get_learning(
+        self,
+        app_id: str | None = None,
+        *,
+        learnings_dir: Path | str | None = None,
+    ) -> AppLearning | None:
+        target = app_id or (self.tracker.latest.foreground_app if self.tracker.latest else "")
+        return load_app_learning(target, learnings_dir=learnings_dir) if target else None
+
+    def find_locator(
+        self,
+        locator: str,
+        *,
+        refresh: bool = False,
+    ) -> tuple[UISnapshot, list[UIElement]]:
+        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        return snap, resolve_locator(snap, locator)
+
+    def tap_locator(self, locator: str, *, refresh: bool = True) -> ActionResult:
+        """Resolve an ego-lite semantic locator and tap the matched element."""
+        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        el = resolve_unique_locator(snap, locator)
+        res = self.tap(el.ref, snap.snapshot_id)
+        res.detail["locator"] = locator
+        return res
+
+    def long_press_locator(
+        self,
+        locator: str,
+        *,
+        duration_ms: int = 800,
+        refresh: bool = True,
+    ) -> ActionResult:
+        """Resolve a semantic locator and long-press the matched element."""
+        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        el = resolve_unique_locator(snap, locator)
+        res = self.long_press(el.ref, snap.snapshot_id, duration_ms=duration_ms)
+        res.detail["locator"] = locator
+        return res
+
+    def tap_rel(self, rx: float, ry: float, snapshot_id: str | None = None) -> ActionResult:
+        """Tap normalized screen coordinates (0.0..1.0) scaled to current device resolution."""
+        fx, fy = float(rx), float(ry)
+        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+            raise InvalidArgsError(f"Normalized coordinates must be in [0.0, 1.0], got ({fx}, {fy})")
+        if snapshot_id is None:
+            snap, _ = self.observe(mode="compact")
+            sid = snap.snapshot_id
+        else:
+            sid = snapshot_id
+            snap = self.tracker.latest
+            if snap is None or snap.snapshot_id != sid:
+                raise StaleSnapshotError(f"Snapshot {sid!r} is not active; call observe() first")
+        sw, sh = snap.screen_size
+        if sw <= 0 or sh <= 0:
+            raise InvalidArgsError(f"Cannot resolve relative coords without valid screen_size ({sw}x{sh})")
+        px = min(sw - 1, max(0, int(round(sw * fx))))
+        py = min(sh - 1, max(0, int(round(sh * fy))))
+        res = self.tap_xy(px, py, sid)
+        res.detail["rel"] = [round(fx, 4), round(fy, 4)]
+        return res
+
+    def verify_frame_change(
+        self,
+        before_png: bytes,
+        *,
+        threshold: int = 3,
+    ) -> dict[str, object]:
+        """Capture a fresh screenshot and verify perceptual dHash delta against ``before_png``."""
+        after_png = self.screenshot()
+        return compare_frames(before_png, after_png, threshold=threshold)
 
     def find(
         self,
@@ -283,6 +367,19 @@ class AndroidAdapter(_BaseAdapter):
     def get_foreground_app(self) -> str:
         return str(self._require_driver().foreground_app().get("package") or "")
 
+    def _apply_app_learning(self, package: str) -> None:
+        """Auto-apply per-app learnings hints (e.g. skip failing u2 hooks on WeChat)."""
+        drv = self._drv
+        if drv is None or not package:
+            return
+        learning = load_app_learning(package)
+        if learning is None:
+            return
+        if learning.prefer_adb_input and hasattr(drv, "_prefer_adb_input"):
+            drv._prefer_adb_input = True
+        if learning.prefer_adb_screenshot and hasattr(drv, "_prefer_adb_screenshot"):
+            drv._prefer_adb_screenshot = True
+
     def observe(
         self,
         mode: ObserveMode = "compact",
@@ -295,6 +392,7 @@ class AndroidAdapter(_BaseAdapter):
         h = int(info.get("displayHeight") or 2400)
         orientation = "landscape" if w > h else "portrait"
         fg = str(info.get("currentPackageName") or "") or self.get_foreground_app()
+        self._apply_app_learning(fg)
         xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         return self.tracker.capture(
@@ -498,6 +596,17 @@ class AndroidAdapter(_BaseAdapter):
             "stop_app",
             lambda: self._require_driver().stop_app(pkg),
             {"app_id": pkg},
+            bump_on_success=True,
+        )
+
+    def open_url(self, url: str, *, app_id: str | None = None) -> ActionResult:
+        clean = url.strip()
+        if not clean:
+            raise InvalidArgsError("url must be non-empty")
+        return self._run_mutating(
+            "open_url",
+            lambda: self._require_driver().open_url(clean, package=app_id),
+            {"url": clean, "app_id": app_id},
             bump_on_success=True,
         )
 
@@ -890,6 +999,19 @@ class IosAdapter(_BaseAdapter):
             "stop_app",
             lambda: self._wda.terminate_app(bid),
             {"app_id": bid},
+            bump_on_success=True,
+        )
+
+    def open_url(self, url: str, *, app_id: str | None = None) -> ActionResult:
+        _ = app_id
+        clean = url.strip()
+        if not clean:
+            raise InvalidArgsError("url must be non-empty")
+        self._ensure_connected()
+        return self._run_mutating(
+            "open_url",
+            lambda: self._wda.open_url(clean),
+            {"url": clean},
             bump_on_success=True,
         )
 

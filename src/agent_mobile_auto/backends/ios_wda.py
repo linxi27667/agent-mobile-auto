@@ -434,6 +434,10 @@ class IosWdaBackend:
         )
         return bool(resp.get("value"))
 
+    def open_url(self, url: str) -> None:
+        sid = self.ensure_session()
+        self._request("POST", f"/session/{sid}/url", {"url": url.strip()}, mutating=True)
+
     def health_check(self) -> dict[str, Any]:
         sig = signing_expiry_warning(self.signing_expires_at)
         try:

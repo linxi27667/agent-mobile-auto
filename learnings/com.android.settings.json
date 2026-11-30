@@ -1,0 +1,21 @@
+{
+  "app_id": "com.android.settings",
+  "platform": "android",
+  "name": "Android Settings",
+  "accessibility_shielded": false,
+  "prefer_adb_input": false,
+  "prefer_adb_screenshot": false,
+  "prefer_clipboard_input": false,
+  "notes": [
+    "Standard Android accessibility tree works reliably with compact L1/L2 snapshots and semantic locators."
+  ],
+  "locators": {
+    "search": "role:TextField",
+    "back": "role:Button[name~=\"返回\"]"
+  },
+  "relative_regions": {},
+  "deep_links": {
+    "wifi": "android.settings.WIFI_SETTINGS",
+    "developer": "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"
+  }
+}

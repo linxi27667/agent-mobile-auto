@@ -1,0 +1,23 @@
+{
+  "app_id": "com.tencent.mm",
+  "platform": "android",
+  "name": "WeChat",
+  "accessibility_shielded": true,
+  "prefer_adb_input": true,
+  "prefer_adb_screenshot": true,
+  "prefer_clipboard_input": true,
+  "notes": [
+    "WeChat hides its UiAutomation hierarchy on Android 14+/OEM ROMs; use screenshot/vision grounding + normalized relative coordinates.",
+    "Use ADB socket input fallback for tap/swipe and clipboard + KEYCODE_PASTE (279) for Unicode/CJK text.",
+    "Always visually verify the chat header before sending messages."
+  ],
+  "locators": {},
+  "relative_regions": {
+    "top_search_icon": [0.83, 0.078],
+    "first_search_contact": [0.33, 0.211],
+    "chat_input_bar": [0.44, 0.945],
+    "send_button_with_kb": [0.912, 0.552],
+    "emoji_button_with_kb": [0.84, 0.552]
+  },
+  "deep_links": {}
+}

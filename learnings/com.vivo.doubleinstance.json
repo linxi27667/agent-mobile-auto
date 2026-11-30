@@ -1,0 +1,20 @@
+{
+  "app_id": "com.vivo.doubleinstance",
+  "platform": "android",
+  "name": "OriginOS Dual-App Resolver",
+  "accessibility_shielded": false,
+  "prefer_adb_input": false,
+  "prefer_adb_screenshot": false,
+  "prefer_clipboard_input": false,
+  "notes": [
+    "Shown on vivo/iQOO OriginOS when launching an app that has App Clone enabled.",
+    "Dialog auto-dismisses after a few seconds; tap id:main immediately in a single batch/exec call."
+  ],
+  "locators": {
+    "primary_app": "id:main",
+    "cloned_app": "id:clone",
+    "close": "role:Button[name=\"关闭\"]"
+  },
+  "relative_regions": {},
+  "deep_links": {}
+}

@@ -146,3 +146,43 @@ def compress_screenshot(
         else:
             img.save(out, format="PNG", optimize=True)
         return out.getvalue()
+
+
+def frame_dhash(screenshot_bytes: bytes, *, hash_size: int = 8) -> int:
+    """Compute a fast 64-bit perceptual difference hash (dHash) for post-action screen diffing."""
+    with Image.open(io.BytesIO(screenshot_bytes)) as src_img:
+        gray = src_img.convert("L").resize(
+            (hash_size + 1, hash_size),
+            Image.Resampling.BILINEAR,
+        )
+        pixels = gray.tobytes()
+    bits = 0
+    for row in range(hash_size):
+        row_start = row * (hash_size + 1)
+        for col in range(hash_size):
+            bits = (bits << 1) | int(pixels[row_start + col] > pixels[row_start + col + 1])
+    return bits
+
+
+def frame_hamming_distance(hash_a: int, hash_b: int) -> int:
+    """Return Hamming bit distance between two perceptual dHash integers."""
+    return (hash_a ^ hash_b).bit_count()
+
+
+def compare_frames(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    *,
+    threshold: int = 3,
+) -> dict[str, object]:
+    """Compare before/after screenshots to verify whether an action visibly changed the UI."""
+    h1 = frame_dhash(before_bytes)
+    h2 = frame_dhash(after_bytes)
+    dist = frame_hamming_distance(h1, h2)
+    return {
+        "changed": dist >= threshold,
+        "hamming_distance": dist,
+        "threshold": threshold,
+        "before_dhash": f"{h1:016x}",
+        "after_dhash": f"{h2:016x}",
+    }

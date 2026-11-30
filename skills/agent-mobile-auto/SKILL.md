@@ -15,9 +15,11 @@ Drive real Android (`uiautomator2` persistent RPC / `adb` fallback) and non-jail
    - Prefer `agent-mobile observe --mode compact -i` (~90%+ token savings vs raw XML).
    - Use `--mode diff` for incremental polling on unchanged screens.
    - Escalate to `agent-mobile screenshot --som --max-width 720` when visual context or canvas/Flutter/WebView grounding is needed.
-4. **Act with scoped refs or batch**:
-   - Pass `@<snapshot_id>:e01` (e.g., `agent-mobile tap @snap-1-0001:e03`).
-   - Combine multi-step sequences (`observe` -> `tap @latest:e01` -> `type` -> `wait`) into one `agent-mobile batch --stdin` or `mobile_batch` MCP call to keep a single session and lease.
+4. **Act with semantic locators, scoped refs, batch, or Code-First `exec`**:
+   - Use semantic locators (`role:Button[name="Wi-Fi"]`, `text~="Search"`, `id:main`) or scoped refs (`@<snapshot_id>:e01`).
+   - Use normalized coordinates (`--rx 0.83 --ry 0.078`) + `--verify-frame-change` for accessibility-shielded apps (WeChat/Flutter/games); inspect `agent-mobile learnings show <pkg>` first.
+   - Use `agent-mobile open-url --url <uri>` for Deep-Link / Android intent shortcuts.
+   - Combine multi-step sequences into `agent-mobile batch --stdin` or conditional workflows into `agent-mobile exec --code "..."` to keep a single session and lease.
 5. **Respect safety & recovery states**:
    - If a human is using the phone, set `agent-mobile lease --manual` (automated writes fail closed with exit code `2` / `MANUAL_TAKEOVER`); clear with `--release` afterward.
    - If a mutating call returns `state: "NEEDS_REVIEW"`, **never retry blindly** — call `observe` first to verify whether the action landed.

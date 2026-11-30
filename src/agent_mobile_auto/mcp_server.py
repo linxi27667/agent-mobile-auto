@@ -18,6 +18,12 @@ from agent_mobile_auto.engine import (
     save_tracker,
 )
 from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError
+from agent_mobile_auto.learnings import (
+    AppLearning,
+    list_app_learnings,
+    load_app_learning,
+    save_app_learning,
+)
 from agent_mobile_auto.lease import (
     DeviceLease,
     clear_manual_mode,
@@ -25,8 +31,10 @@ from agent_mobile_auto.lease import (
     recover_device,
     set_manual_mode,
 )
+from agent_mobile_auto.locators import is_semantic_locator
 from agent_mobile_auto.paths import default_state_path
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
+from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -72,11 +80,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_find",
-        "description": "Search UI elements by text, role, or resource_id and return scoped refs.",
+        "description": "Search UI elements by semantic locator (e.g. role:Button[name='OK']), text, role, or resource_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 **_DEVICE_PROPS,
+                "locator": {"type": "string", "description": "Optional semantic locator e.g. role:Button[name~='Wi-Fi']"},
                 "text": {"type": "string"},
                 "exact": {"type": "boolean", "default": False},
                 "role": {"type": "string"},
@@ -126,15 +135,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_tap",
-        "description": "Tap a scoped element ref (e.g. '@snap-1-0001:e03') or coordinate bound to snapshot_id, with pre-tap freshness verification.",
+        "description": "Tap a semantic locator, scoped ref ('@snap-1-0001:e03'), normalized (rx, ry), or pixel (x, y) coordinate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 **_DEVICE_PROPS,
+                "locator": {"type": "string", "description": "Semantic locator e.g. role:Button[name='OK'] or id:main"},
                 "ref": {"type": "string", "description": "Scoped ref '@<snapshot_id>:e01' or ref + snapshot_id"},
                 "snapshot_id": {"type": "string"},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
+                "rx": {"type": "number", "description": "Normalized X coordinate in [0.0, 1.0]"},
+                "ry": {"type": "number", "description": "Normalized Y coordinate in [0.0, 1.0]"},
+                "verify_frame_change": {"type": "boolean", "default": False},
             },
             "required": ["platform", "device"],
         },
@@ -222,7 +235,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_batch",
-        "description": "Execute a multi-step action sequence in one live session and lease (supports 'latest:e01' ref binding).",
+        "description": "Execute a multi-step action sequence in one live session and lease (supports semantic locators, '@latest:e01', tap_rel, and verify_frame_change).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -235,6 +248,43 @@ TOOLS: list[dict[str, Any]] = [
                 "stop_on_error": {"type": "boolean", "default": True},
             },
             "required": ["platform", "device", "steps"],
+        },
+    },
+    {
+        "name": "mobile_exec",
+        "description": "Code-First runner: execute a conditional Python workflow snippet with injected 'mobile' facade in a single session & lease.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "code": {"type": "string", "description": "Python workflow snippet using 'mobile' facade; assign 'result' to return data"},
+            },
+            "required": ["platform", "device", "code"],
+        },
+    },
+    {
+        "name": "mobile_open_url",
+        "description": "Open a Deep-Link URI (https://..., weixin://...) or Android intent action directly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "url": {"type": "string"},
+                "app": {"type": "string", "description": "Optional target Android package"},
+            },
+            "required": ["platform", "device", "url"],
+        },
+    },
+    {
+        "name": "mobile_learnings",
+        "description": "List, read, or save structured per-app operational learnings (accessibility quirks, locators, relative regions).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "show", "save"], "default": "list"},
+                "app_id": {"type": "string"},
+                "profile": {"type": "object", "description": "AppLearning JSON object (for action='save')"},
+            },
         },
     },
 ]
@@ -286,6 +336,25 @@ class MobileMcpServer:
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if name == "mobile_devices":
             return self._text_block(Envelope.success(name, list_all_devices()))
+
+        if name == "mobile_learnings":
+            act = str(args.get("action", "list")).lower()
+            if act == "list":
+                items = list_app_learnings()
+                return self._text_block(Envelope.success(name, {"count": len(items), "items": [i.to_dict() for i in items]}))
+            if act == "show":
+                app_id = str(args.get("app_id") or "").strip()
+                item = load_app_learning(app_id)
+                if item is None:
+                    raise InvalidArgsError(f"No learning profile found for {app_id!r}")
+                return self._text_block(Envelope.success(name, item.to_dict()))
+            if act == "save":
+                prof = args.get("profile")
+                if not isinstance(prof, dict) or not prof.get("app_id"):
+                    raise InvalidArgsError("mobile_learnings save requires 'profile' object with 'app_id'")
+                saved = save_app_learning(AppLearning.from_dict(prof))
+                return self._text_block(Envelope.success(name, {"path": str(saved), "app_id": prof["app_id"]}))
+            raise InvalidArgsError(f"Unsupported mobile_learnings action {act!r}")
 
         if name == "mobile_lease":
             plat = str(args["platform"])
@@ -354,14 +423,20 @@ class MobileMcpServer:
         if name == "mobile_find":
             try:
                 adapter.connect()
-                snap, matches = adapter.find(
-                    text=args.get("text"),
-                    exact=bool(args.get("exact", False)),
-                    role=args.get("role"),
-                    resource_id=args.get("resource_id"),
-                    interactive_only=bool(args.get("interactive_only", False)),
-                    refresh=bool(args.get("refresh", True)),
-                )
+                if args.get("locator") and is_semantic_locator(str(args["locator"])):
+                    snap, matches = adapter.find_locator(
+                        str(args["locator"]),
+                        refresh=bool(args.get("refresh", True)),
+                    )
+                else:
+                    snap, matches = adapter.find(
+                        text=args.get("text"),
+                        exact=bool(args.get("exact", False)),
+                        role=args.get("role"),
+                        resource_id=args.get("resource_id"),
+                        interactive_only=bool(args.get("interactive_only", False)),
+                        refresh=bool(args.get("refresh", True)),
+                    )
                 save_tracker(state_path, adapter.tracker)
                 return self._text_block(
                     Envelope.success(
@@ -460,17 +535,32 @@ class MobileMcpServer:
         try:
             adapter.connect()
             if name == "mobile_tap":
-                if args.get("ref"):
+                before_png = adapter.screenshot() if bool(args.get("verify_frame_change", False)) else None
+                if args.get("locator"):
+                    res = adapter.tap_locator(str(args["locator"]), refresh=True)
+                elif args.get("ref") and is_semantic_locator(str(args["ref"])):
+                    res = adapter.tap_locator(str(args["ref"]), refresh=True)
+                elif args.get("ref"):
                     snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
                     res = adapter.tap(ref_id, snap_id)
+                elif args.get("rx") is not None and args.get("ry") is not None:
+                    res = adapter.tap_rel(float(args["rx"]), float(args["ry"]), args.get("snapshot_id"))
                 elif args.get("x") is not None and args.get("y") is not None and args.get("snapshot_id"):
                     res = adapter.tap_xy(int(args["x"]), int(args["y"]), str(args["snapshot_id"]))
                 else:
-                    raise InvalidArgsError("mobile_tap requires 'ref' or ('x', 'y', 'snapshot_id')")
+                    raise InvalidArgsError(
+                        "mobile_tap requires 'locator', 'ref', ('rx','ry'), or ('x', 'y', 'snapshot_id')"
+                    )
+                if before_png is not None:
+                    res.detail["frame_diff"] = adapter.verify_frame_change(before_png)
                 data = res.to_dict()
             elif name == "mobile_long_press":
-                snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
-                data = adapter.long_press(ref_id, snap_id, duration_ms=int(args.get("duration_ms", 800))).to_dict()
+                raw_ref = str(args["ref"])
+                if is_semantic_locator(raw_ref):
+                    data = adapter.long_press_locator(raw_ref, duration_ms=int(args.get("duration_ms", 800))).to_dict()
+                else:
+                    snap_id, ref_id = parse_scoped_ref(raw_ref, args.get("snapshot_id"))
+                    data = adapter.long_press(ref_id, snap_id, duration_ms=int(args.get("duration_ms", 800))).to_dict()
             elif name == "mobile_swipe":
                 data = adapter.swipe(
                     args["direction"],
@@ -487,8 +577,12 @@ class MobileMcpServer:
                 if not app_id:
                     raise InvalidArgsError(f"mobile_app action={act!r} requires 'app'")
                 data = (adapter.launch_app(app_id) if act == "launch" else adapter.stop_app(app_id)).to_dict()
+            elif name == "mobile_open_url":
+                data = adapter.open_url(str(args["url"]), app_id=args.get("app")).to_dict()
             elif name == "mobile_batch":
                 data = execute_batch(adapter, args["steps"], stop_on_error=bool(args.get("stop_on_error", True)))
+            elif name == "mobile_exec":
+                data = run_code(adapter, str(args["code"]))
             else:
                 raise InvalidArgsError(f"Unknown MCP tool: {name!r}")
 

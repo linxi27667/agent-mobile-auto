@@ -312,6 +312,21 @@ class AndroidU2Backend:
     def stop_app(self, package: str) -> None:
         self.device.app_stop(package)
 
+    def open_url(self, uri: str, *, package: str | None = None) -> None:
+        """Open a deep link URI or Android intent action directly."""
+        clean = uri.strip()
+        if "://" in clean:
+            cmd = ["am", "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", clean]
+            if package:
+                cmd.extend(["-p", package.strip()])
+            self._adb_shell(cmd)
+        else:
+            # Support Android intent action strings like 'android.settings.WIFI_SETTINGS'
+            cmd = ["am", "start", "--user", "0", "-a", clean]
+            if package:
+                cmd.extend(["-p", package.strip()])
+            self._adb_shell(cmd)
+
     def list_apps(self) -> list[dict[str, Any]]:
         pkgs = self.device.app_list()
         return [{"app_id": str(pkg)} for pkg in sorted(set(pkgs))]
