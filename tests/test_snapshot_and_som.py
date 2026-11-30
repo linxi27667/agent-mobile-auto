@@ -208,3 +208,50 @@ def test_som_overlay_scales_retina_and_compresses() -> None:
 
     webp = compress_screenshot(raw_png, max_width=390, image_format="WEBP", quality=80)
     assert webp[:4] == b"RIFF"
+
+
+def test_android_filters_systemui_noise_aggregates_container_text_and_tolerates_index_shift() -> None:
+    xml_v1 = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="08:30" package="com.android.systemui" class="android.widget.TextView" bounds="[0,0][120,60]" enabled="true" clickable="false" />
+  <node text="12.5KB/s" package="com.android.systemui" class="android.widget.TextView" bounds="[700,0][820,60]" enabled="true" clickable="false" />
+  <node text="" resource-id="id/row_wechat" package="com.example.app" class="android.widget.LinearLayout" bounds="[40,300][1000,450]" enabled="true" clickable="true">
+    <node text="WeChat" package="com.example.app" class="android.widget.TextView" bounds="[60,320][300,380]" enabled="true" clickable="false" />
+    <node text="Primary" package="com.example.app" class="android.widget.TextView" bounds="[60,390][300,430]" enabled="true" clickable="false" />
+  </node>
+</hierarchy>
+"""
+    snap1 = parse_ui_xml(
+        xml_v1,
+        platform="android",
+        device_id="DEV01",
+        snapshot_id="snap-1-0001",
+        generation=1,
+        foreground_app="com.example.app",
+        screen_size=(1080, 2400),
+    )
+    # SystemUI non-clickable status bar nodes are filtered out; clickable container inherits descendant text
+    assert all("08:30" not in el.label and "KB/s" not in el.label for el in snap1.elements)
+    row = snap1.elements[0]
+    assert row.role == "Button"
+    assert row.label == "WeChat | Primary"
+
+    # Insert an unrelated banner before the row so its ref shifts from e01 -> e02,
+    # while its semantic_key and bounds stay identical -> verify_element_still_valid passes
+    xml_v2 = xml_v1.replace(
+        '<node text="" resource-id="id/row_wechat"',
+        '<node text="Notice" package="com.example.app" class="android.widget.TextView" bounds="[40,100][1000,160]" enabled="true" clickable="false" />\n  <node text="" resource-id="id/row_wechat"',
+    )
+    snap2 = parse_ui_xml(
+        xml_v2,
+        platform="android",
+        device_id="DEV01",
+        snapshot_id="live",
+        generation=1,
+        foreground_app="com.example.app",
+        screen_size=(1080, 2400),
+    )
+    assert snap2.elements[0].label == "Notice"
+    assert snap2.elements[1].label == "WeChat | Primary"
+    verify_element_still_valid(snap1, snap2, ref="e01")
+

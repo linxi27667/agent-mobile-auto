@@ -18,7 +18,7 @@ from typing import Any, Literal
 from filelock import FileLock, Timeout
 
 from agent_mobile_auto.errors import LeaseError, ManualTakeoverError
-from agent_mobile_auto.paths import default_lock_dir, safe_device_key
+from agent_mobile_auto.paths import default_lock_dir, resolve_adb_exe, safe_device_key
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -459,7 +459,7 @@ def recover_device(
         if plat == "android":
             try:
                 res = subprocess.run(
-                    ["adb", "-s", clean_id, "reconnect"],
+                    [resolve_adb_exe(), "-s", clean_id, "reconnect"],
                     capture_output=True,
                     text=True,
                     errors="ignore",

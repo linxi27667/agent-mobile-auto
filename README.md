@@ -32,7 +32,7 @@
 | **Set-of-Mark (SoM) 标注截图** | 自动处理 iOS Retina 2x/3x 逻辑坐标缩放，在截图上叠加高对比度 `[e01]` 编号框与可选缩图压缩，直接通过 MCP `image` 块喂给 VLM |
 | **跨进程独占租约 + `--manual` 接管锁** | `FileLock` + 心跳边车 + `pid_exists` 存活判定；人工接管时阻塞所有 AI 写入（退出码 `2`）并递增 `lease_epoch` 使旧快照立即失效 |
 | **模糊超时保护 (`NEEDS_REVIEW`)** | 写操作 POST 响应丢失/超时不盲目重放，返回 `NEEDS_REVIEW` 并强制重新 `observe` 核实状态 |
-| **Android 毫秒级热态 + IME 零破坏** | 默认 `uiautomator2` 常驻 RPC + `waitForIdleTimeout=0` 缓存，同时保留纯标准库 `adb` 降级驱动；优先原生 UiAutomation `focused.set_text` 规避国产 ROM 静默装包拦截，并在 `try/finally` 中 100% 还原原输入法 |
+| **Android 毫秒级热态 + 微信/OEM 穿透 + IME 零破坏** | 默认 `uiautomator2` 常驻 RPC + `waitForIdleTimeout=0` 缓存，自动解析 `adbutils` 内置 `adb`（免配 PATH）；遇微信/OriginOS 等拦截 `u2` 截图或点击时自动无缝降级至 ADB `screencap`/`input`；三级 Unicode 输入链路（`AdbKeyboard` → `focused.set_text` → 剪贴板 + `KEYCODE_PASTE`），穿透无障碍屏蔽应用并在 `try/finally` 中 100% 还原原输入法 |
 | **iOS Loopback 安全边界** | WDA 强制仅限 `127.0.0.1` / `localhost`，执行端口-UDID-iOS 版本 fail-closed 归属校验与 7 天免费签名到期预警，`back()` 显式返回 `UNSUPPORTED_ACTION` |
 | **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话执行多步流水线（支持 `@latest:e01`）；内置零依赖 stdio MCP Server（14 个 `mobile_*` 工具） |
 
@@ -80,6 +80,11 @@ uv sync --extra ios --extra dev
 ### CLI 常用命令
 
 ```bash
+# 0. Android 11+ WLAN 无线调试配对与 mDNS 发现（免插线、免手动配 adb PATH）
+uv run agent-mobile wifi pair 192.168.1.50:37000 123456
+uv run agent-mobile wifi mdns
+uv run agent-mobile wifi connect 192.168.1.50:41000
+
 # 1. 发现已连接的 Android / iOS 设备
 uv run agent-mobile devices
 

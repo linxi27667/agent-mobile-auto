@@ -4,11 +4,31 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 APP_DIR_NAME = "agent-mobile-auto"
+
+
+def resolve_adb_exe() -> str:
+    """Resolve adb executable: env override -> PATH -> bundled adbutils binary."""
+    override = os.environ.get("AGENT_MOBILE_ADB_EXE", "").strip()
+    if override and Path(override).is_file():
+        return override
+    on_path = shutil.which("adb")
+    if on_path:
+        return on_path
+    try:
+        import adbutils
+
+        bundled = adbutils.adb_path()
+        if bundled and Path(bundled).is_file():
+            return str(bundled)
+    except Exception:
+        pass
+    return "adb"
 
 
 def default_data_dir() -> Path:

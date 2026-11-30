@@ -242,11 +242,38 @@ class UISnapshot:
         return matches
 
 
-def _collect_android_elements(root: ET.Element) -> list[UIElement]:
+def _aggregate_descendant_text(node: ET.Element, *, max_parts: int = 3, max_chars: int = 80) -> str:
+    """Collect concise visible text from descendant nodes for clickable containers without own label."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for child in node.iter("node"):
+        if child is node:
+            continue
+        txt = _clean_text(child.attrib.get("text")) or _clean_text(child.attrib.get("content-desc"))
+        if not txt or txt in seen:
+            continue
+        seen.add(txt)
+        parts.append(txt)
+        if len(parts) >= max_parts:
+            break
+    joined = " | ".join(parts)
+    return joined[:max_chars] if len(joined) > max_chars else joined
+
+
+def _collect_android_elements(root: ET.Element, *, foreground_app: str = "") -> list[UIElement]:
     out: list[UIElement] = []
     seen_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    filter_systemui = bool(foreground_app) and foreground_app.strip().lower() != "com.android.systemui"
+
     for node in root.iter("node"):
         attrib = node.attrib
+        pkg = attrib.get("package", "").strip()
+        clickable = _bool_attr(attrib.get("clickable"))
+        long_clickable = _bool_attr(attrib.get("long-clickable"))
+        checkable = _bool_attr(attrib.get("checkable"))
+        if filter_systemui and pkg == "com.android.systemui" and not (clickable or long_clickable or checkable):
+            continue
+
         m = _ANDROID_BOUNDS_RE.search(attrib.get("bounds", ""))
         if not m:
             continue
@@ -262,9 +289,6 @@ def _collect_android_elements(root: ET.Element) -> list[UIElement]:
         res_id = attrib.get("resource-id", "").strip()
 
         enabled = _bool_attr(attrib.get("enabled"), default=True)
-        clickable = _bool_attr(attrib.get("clickable"))
-        long_clickable = _bool_attr(attrib.get("long-clickable"))
-        checkable = _bool_attr(attrib.get("checkable"))
         checked = _bool_attr(attrib.get("checked"))
         selected = _bool_attr(attrib.get("selected"))
         scrollable = _bool_attr(attrib.get("scrollable"))
@@ -273,6 +297,13 @@ def _collect_android_elements(root: ET.Element) -> list[UIElement]:
             "android.widget.AutoCompleteTextView",
         }
         role = _normalize_android_role(class_name, clickable, editable)
+
+        # For clickable containers with no direct text/desc (e.g. list rows / settings cards),
+        # aggregate concise child labels so `-i` snapshots remain human & LLM readable.
+        if not label and (clickable or long_clickable) and not editable:
+            agg = _aggregate_descendant_text(node)
+            if agg:
+                label = agg
 
         actionable = clickable or long_clickable or checkable or editable or role in _ACTIONABLE_ROLES
         has_status = bool(label or value or checked or selected)
@@ -412,7 +443,7 @@ def parse_ui_xml(
 
     norm_platform = platform.strip().lower()
     if norm_platform == "android" or root.tag == "hierarchy":
-        raw_elements = _collect_android_elements(root)
+        raw_elements = _collect_android_elements(root, foreground_app=foreground_app)
     else:
         raw_elements = _collect_ios_elements(root)
 
@@ -517,22 +548,27 @@ def verify_element_still_valid(
             raise ElementNotFoundError(
                 f"Element ref {ref!r} not found in snapshot {expected_snap.snapshot_id!r}"
             )
-        live_at_ref = live_snap.by_ref.get(ref)
-        if live_at_ref is None or live_at_ref.semantic_key != orig.semantic_key:
+        live_target = live_snap.by_ref.get(ref)
+        if live_target is None or live_target.semantic_key != orig.semantic_key:
+            # Allow index shift caused by unrelated nodes (e.g. banners/notifications)
+            # as long as the exact semantic_key still resolves uniquely and stays within bounds.
+            candidates = [el for el in live_snap.elements if el.semantic_key == orig.semantic_key]
+            live_target = candidates[0] if len(candidates) == 1 else None
+        if live_target is None:
             raise StaleSnapshotError(
                 f"Target element [{ref}] ({orig.role} {orig.label!r}) changed or disappeared; re-observe before tapping"
             )
         ocx, ocy = orig.center
-        lcx, lcy = live_at_ref.center
+        lcx, lcy = live_target.center
         if abs(lcx - ocx) > max_center_shift_px or abs(lcy - ocy) > max_center_shift_px:
             raise StaleSnapshotError(
                 f"Target element [{ref}] shifted from {(ocx, ocy)} to {(lcx, lcy)}; re-observe before tapping"
             )
-        if "disabled" in live_at_ref.flags and "disabled" not in orig.flags:
+        if "disabled" in live_target.flags and "disabled" not in orig.flags:
             raise StaleSnapshotError(f"Target element [{ref}] became disabled; re-observe before tapping")
 
         live_idx = next(
-            (i for i, item in enumerate(live_snap.elements) if item.ref == ref),
+            (i for i, item in enumerate(live_snap.elements) if item.ref == live_target.ref),
             len(live_snap.elements),
         )
         for later in live_snap.elements[live_idx + 1 :]:

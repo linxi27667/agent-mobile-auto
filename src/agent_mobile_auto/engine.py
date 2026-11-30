@@ -12,6 +12,7 @@ from typing import Any
 from agent_mobile_auto.adapters import AndroidAdapter, AndroidDriverMode, IosAdapter
 from agent_mobile_auto.backends.ios_device import IosDeviceBackend, IosDeviceError
 from agent_mobile_auto.errors import InvalidArgsError, StaleSnapshotError
+from agent_mobile_auto.paths import resolve_adb_exe
 from agent_mobile_auto.protocol import parse_scoped_ref
 from agent_mobile_auto.snapshot import SnapshotTracker
 
@@ -39,7 +40,7 @@ def list_all_devices() -> dict[str, Any]:
     android_devices: list[dict[str, str]] = []
     try:
         out = subprocess.check_output(
-            ["adb", "devices", "-l"],
+            [resolve_adb_exe(), "devices", "-l"],
             text=True,
             errors="ignore",
             timeout=10,
@@ -72,6 +73,54 @@ def list_all_devices() -> dict[str, Any]:
         ios_devices = [{"error": str(exc)}]
 
     return {"android": android_devices, "ios": ios_devices}
+
+
+def adb_pair(host_port: str, code: str, *, timeout: float = 20.0) -> dict[str, Any]:
+    """Pair an Android 11+ device over WLAN wireless debugging."""
+    res = subprocess.run(
+        [resolve_adb_exe(), "pair", host_port.strip(), code.strip()],
+        capture_output=True,
+        text=True,
+        errors="ignore",
+        timeout=timeout,
+        check=False,
+    )
+    out = (res.stdout or res.stderr).strip()
+    return {"ok": res.returncode == 0 and "successfully paired" in out.lower(), "output": out}
+
+
+def adb_connect(host_port: str, *, timeout: float = 15.0) -> dict[str, Any]:
+    """Connect to an Android device over WLAN ADB."""
+    res = subprocess.run(
+        [resolve_adb_exe(), "connect", host_port.strip()],
+        capture_output=True,
+        text=True,
+        errors="ignore",
+        timeout=timeout,
+        check=False,
+    )
+    out = (res.stdout or res.stderr).strip()
+    ok = res.returncode == 0 and ("connected to" in out.lower() or "already connected" in out.lower())
+    return {"ok": ok, "output": out}
+
+
+def adb_mdns_services(*, timeout: float = 10.0) -> list[dict[str, str]]:
+    """List Android wireless debugging endpoints discovered via mDNS."""
+    out = subprocess.check_output(
+        [resolve_adb_exe(), "mdns", "services"],
+        text=True,
+        errors="ignore",
+        timeout=timeout,
+    )
+    services: list[dict[str, str]] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("list of "):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            services.append({"name": parts[0], "service": parts[1], "endpoint": parts[2]})
+    return services
 
 
 def load_tracker(state_path: Path, platform: str, device_id: str) -> SnapshotTracker:

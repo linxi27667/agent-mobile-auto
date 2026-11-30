@@ -6,6 +6,8 @@ import re
 import subprocess
 from typing import Any
 
+from agent_mobile_auto.paths import resolve_adb_exe
+
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 _ADB_KEYCODES: dict[str, str] = {
@@ -37,7 +39,7 @@ class AndroidAdbBackend:
         self.command_timeout = float(command_timeout)
 
     def _run(self, args: list[str], *, binary: bool = False, timeout: float | None = None) -> Any:
-        cmd = ["adb", "-s", self.serial, *args]
+        cmd = [resolve_adb_exe(), "-s", self.serial, *args]
         res = subprocess.run(
             cmd,
             capture_output=True,

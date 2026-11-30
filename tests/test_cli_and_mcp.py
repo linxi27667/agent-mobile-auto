@@ -164,3 +164,26 @@ def test_mcp_server_handshake_tools_and_som_image(
     unknown = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "foo/bar"})
     assert unknown is not None
     assert unknown["error"]["code"] == -32601
+
+
+def test_cli_wifi_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "adb_pair", lambda ep, code: {"ok": True, "output": f"paired {ep}"})
+    monkeypatch.setattr(cli, "adb_connect", lambda ep: {"ok": True, "output": f"connected {ep}"})
+    monkeypatch.setattr(
+        cli,
+        "adb_mdns_services",
+        lambda: [{"name": "adb-demo", "service": "_adb-tls-connect._tcp", "endpoint": "10.0.0.5:39000"}],
+    )
+
+    assert cli.main(["wifi", "pair", "10.0.0.5:35000", "123456"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    assert cli.main(["wifi", "connect", "10.0.0.5:39000"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    assert cli.main(["wifi", "mdns"]) == 0
+    mdns_env = json.loads(capsys.readouterr().out)
+    assert mdns_env["data"]["count"] == 1
+

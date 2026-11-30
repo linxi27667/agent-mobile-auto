@@ -11,6 +11,9 @@ from typing import Any
 
 from agent_mobile_auto import __version__
 from agent_mobile_auto.engine import (
+    adb_connect,
+    adb_mdns_services,
+    adb_pair,
     batch_requires_write,
     execute_batch,
     list_all_devices,
@@ -67,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("devices", help="List connected Android and iOS devices")
+
+    p_wifi = sub.add_parser("wifi", help="Pair, connect, or discover Android WLAN wireless debugging devices")
+    wifi_sub = p_wifi.add_subparsers(dest="wifi_cmd", required=True)
+    p_wpair = wifi_sub.add_parser("pair", help="Pair an Android 11+ device using wireless debugging pairing code")
+    p_wpair.add_argument("endpoint", help="IP:PORT shown on the pairing dialog")
+    p_wpair.add_argument("code", help="6-digit pairing code")
+    p_wconn = wifi_sub.add_parser("connect", help="Connect to an Android wireless debugging IP:PORT")
+    p_wconn.add_argument("endpoint", help="IP:PORT shown on the Wireless Debugging screen")
+    wifi_sub.add_parser("mdns", help="Discover Android wireless debugging endpoints on local LAN via mDNS")
 
     p_doc = sub.add_parser("doctor", help="Check device health, capabilities, and lease state")
     _add_device_args(p_doc)
@@ -203,6 +215,23 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "devices":
         _emit(Envelope.success("devices", list_all_devices()))
         return 0
+
+    if cmd == "wifi":
+        try:
+            if args.wifi_cmd == "pair":
+                res = adb_pair(args.endpoint, args.code)
+                _emit(Envelope.success("wifi.pair", res))
+                return 0 if res["ok"] else 1
+            if args.wifi_cmd == "connect":
+                res = adb_connect(args.endpoint)
+                _emit(Envelope.success("wifi.connect", res))
+                return 0 if res["ok"] else 1
+            services = adb_mdns_services()
+            _emit(Envelope.success("wifi.mdns", {"count": len(services), "services": services}))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("wifi", exc))
+            return 1
 
     if cmd == "skill":
         print(_load_builtin_skill())

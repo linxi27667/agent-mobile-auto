@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import re
+import subprocess
 from typing import Any
+
+from agent_mobile_auto.paths import resolve_adb_exe
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -75,22 +78,62 @@ class AndroidU2Backend:
         return str(self.device.dump_hierarchy(compressed=compressed))
 
     def screenshot_bytes(self) -> bytes:
-        img = self.device.screenshot(format="pillow")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        data = buf.getvalue()
+        try:
+            img = self.device.screenshot(format="pillow")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            data = buf.getvalue()
+            if data.startswith(PNG_SIG):
+                return data
+        except Exception:
+            pass
+        # Fallback to direct ADB exec-out screencap when u2 HTTP stream drops (common on WLAN/OEM ROMs)
+        adb = resolve_adb_exe()
+        data = subprocess.check_output(
+            [adb, "-s", self.serial, "exec-out", "screencap", "-p"],
+            timeout=self.command_timeout,
+        )
         if not data.startswith(PNG_SIG):
-            raise RuntimeError(f"u2 screenshot did not produce valid PNG (len={len(data)})")
+            raise RuntimeError(f"screenshot fallback did not produce valid PNG (len={len(data)})")
         return data
 
+    def _adb_shell(self, args: list[str], timeout: float | None = None) -> str:
+        adb = resolve_adb_exe()
+        res = subprocess.run(
+            [adb, "-s", self.serial, "shell", *args],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=timeout or self.command_timeout,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"adb shell {' '.join(args)} failed (rc={res.returncode}): {res.stderr.strip()}")
+        return (res.stdout or "").strip()
+
     def tap_xy(self, x: int, y: int) -> None:
-        self.device.click(int(x), int(y))
+        ix, iy = int(x), int(y)
+        try:
+            self.device.click(ix, iy)
+        except Exception:
+            # Fallback to ADB input when app/ROM blocks UiAutomation injection (e.g. WeChat on OriginOS)
+            self._adb_shell(["input", "tap", str(ix), str(iy)])
 
     def long_click(self, x: int, y: int, duration: float = 0.8) -> None:
-        self.device.long_click(int(x), int(y), duration=float(duration))
+        ix, iy = int(x), int(y)
+        try:
+            self.device.long_click(ix, iy, duration=float(duration))
+        except Exception:
+            ms = max(200, int(float(duration) * 1000))
+            self._adb_shell(["input", "swipe", str(ix), str(iy), str(ix), str(iy), str(ms)])
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.3) -> None:
-        self.device.swipe(int(x1), int(y1), int(x2), int(y2), duration=float(duration))
+        ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+        try:
+            self.device.swipe(ix1, iy1, ix2, iy2, duration=float(duration))
+        except Exception:
+            ms = max(50, int(float(duration) * 1000))
+            self._adb_shell(["input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(ms)])
 
     def _restore_ime(self, orig_ime: str) -> None:
         if not orig_ime or orig_ime == "null":
@@ -112,7 +155,13 @@ class AndroidU2Backend:
         *,
         allow_ime_install: bool = False,
     ) -> None:
-        """Type Unicode/CJK text safely while preserving user's default IME in try/finally."""
+        """Type Unicode/CJK text safely via 3-tier fallback while preserving user's IME.
+
+        Tier 1: Installed AdbKeyboard IME (if already present).
+        Tier 2: Native UiAutomation focused.set_text (avoids OEM APK install blockers).
+        Tier 3: Device clipboard + KEYCODE_PASTE (279) — works even in apps that hide
+                their accessibility tree (e.g. WeChat, Flutter, Canvas/Games).
+        """
         orig_ime = self.get_default_ime()
         primary_exc: BaseException | None = None
         try:
@@ -120,23 +169,34 @@ class AndroidU2Backend:
                 self.device.send_keys(text, clear=clear)
                 return
 
-            # Prefer native UiAutomation focused set_text to avoid silent AdbKeyboard APK install
-            # (which OEM ROMs like ColorOS / HyperOS block with an interactive install sheet).
-            focused = self.device(focused=True)
-            if focused.exists:
-                if clear:
-                    try:
-                        focused.clear_text()
-                    except Exception:
-                        pass
-                focused.set_text(text)
-                return
+            # Tier 2: native UiAutomation focused set_text
+            try:
+                focused = self.device(focused=True)
+                if focused.exists:
+                    if clear:
+                        try:
+                            focused.clear_text()
+                        except Exception:
+                            pass
+                    focused.set_text(text)
+                    return
+            except Exception:
+                pass
 
-            if not allow_ime_install:
-                raise RuntimeError(
-                    "AdbKeyboard IME not installed and no focused input field found for native set_text; "
-                    "tap the input field first or install AdbKeyboard explicitly"
-                )
+            # Tier 3: clipboard + KEYCODE_PASTE (279)
+            try:
+                self.device.set_clipboard(text, "agent-mobile-auto")
+                if clear:
+                    self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
+                    self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
+                self._adb_shell(["input", "keyevent", "279"])
+                return
+            except Exception as clip_exc:
+                if not allow_ime_install:
+                    raise RuntimeError(
+                        f"Unicode input failed (no focused node and clipboard paste failed: {clip_exc})"
+                    ) from clip_exc
+
             self.device.send_keys(text, clear=clear)
         except BaseException as exc:
             primary_exc = exc
@@ -151,7 +211,23 @@ class AndroidU2Backend:
     def press_key(self, key: str) -> None:
         norm = key.strip().lower()
         mapped = _KEY_MAP.get(norm, norm)
-        self.device.press(mapped)
+        try:
+            self.device.press(mapped)
+        except Exception:
+            adb_key = {
+                "enter": "KEYCODE_ENTER",
+                "back": "KEYCODE_BACK",
+                "home": "KEYCODE_HOME",
+                "delete": "KEYCODE_DEL",
+                "tab": "KEYCODE_TAB",
+                "recent": "KEYCODE_APP_SWITCH",
+                "menu": "KEYCODE_MENU",
+                "volume_up": "KEYCODE_VOLUME_UP",
+                "volume_down": "KEYCODE_VOLUME_DOWN",
+                "power": "KEYCODE_POWER",
+                "search": "KEYCODE_SEARCH",
+            }.get(mapped, mapped.upper())
+            self._adb_shell(["input", "keyevent", adb_key])
 
     def foreground_app(self) -> dict[str, Any]:
         out = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
@@ -162,7 +238,17 @@ class AndroidU2Backend:
         return dict(self.device.app_current())
 
     def start_app(self, package: str, activity: str | None = None) -> None:
-        self.device.app_start(package, activity=activity, wait=True)
+        if activity:
+            self.shell(["am", "start", "--user", "0", "-n", f"{package}/{activity}"])
+            return
+        self.device.app_start(package, wait=True)
+        fg = self.foreground_app().get("package") or ""
+        if fg != package:
+            # Fallback to explicit launcher activity when OEM ROM blocks monkey-based launch
+            resolved = self.shell(["cmd", "package", "resolve-activity", "--brief", package])
+            lines = [ln.strip() for ln in resolved.splitlines() if "/" in ln]
+            if lines:
+                self.shell(["am", "start", "--user", "0", "-n", lines[-1]])
 
     def stop_app(self, package: str) -> None:
         self.device.app_stop(package)

@@ -98,6 +98,7 @@ def test_recover_device_is_scoped_and_never_kills_adb_server(
         seen_cmds.append(cmd)
         return SimpleNamespace(returncode=0, stdout="reconnected", stderr="")
 
+    monkeypatch.setattr("agent_mobile_auto.lease.resolve_adb_exe", lambda: "adb")
     monkeypatch.setattr("agent_mobile_auto.lease.subprocess.run", fake_run)
     res = recover_device("android", "SER-9", lock_dir=tmp_path)
     assert res["ok"] is True
