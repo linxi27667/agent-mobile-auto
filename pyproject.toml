@@ -1,0 +1,73 @@
+[project]
+name = "agent-mobile-auto"
+version = "0.1.0"
+description = "AI-native cross-platform mobile automation engine (Android uiautomator2/ADB + iOS WDA/pymobiledevice3) with compact L1/L2 snapshots, Set-of-Mark overlays, exclusive device leases, batch pipelines, and MCP server."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Jeason Liu", email = "211425393+linxi27667@users.noreply.github.com" },
+]
+keywords = [
+    "ai-agent",
+    "mobile-automation",
+    "android",
+    "ios",
+    "uiautomator2",
+    "webdriveragent",
+    "mcp",
+    "set-of-mark",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "filelock>=3.16.0",
+    "pillow>=10.0.0",
+    "uiautomator2>=3.2.0",
+]
+
+[project.optional-dependencies]
+ios = [
+    "pymobiledevice3>=4.0.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/linxi27667/agent-mobile-auto"
+Repository = "https://github.com/linxi27667/agent-mobile-auto"
+Issues = "https://github.com/linxi27667/agent-mobile-auto/issues"
+
+[project.scripts]
+agent-mobile = "agent_mobile_auto.cli:main"
+agent-mobile-auto = "agent_mobile_auto.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_mobile_auto"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

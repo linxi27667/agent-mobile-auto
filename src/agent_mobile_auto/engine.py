@@ -1,0 +1,339 @@
+"""Shared device discovery, tracker persistence, adapter factory, and batch pipeline runner."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from agent_mobile_auto.adapters import AndroidAdapter, AndroidDriverMode, IosAdapter
+from agent_mobile_auto.backends.ios_device import IosDeviceBackend, IosDeviceError
+from agent_mobile_auto.errors import InvalidArgsError, StaleSnapshotError
+from agent_mobile_auto.protocol import parse_scoped_ref
+from agent_mobile_auto.snapshot import SnapshotTracker
+
+MUTATING_BATCH_ACTIONS = frozenset(
+    {
+        "tap",
+        "tap_xy",
+        "long_press",
+        "swipe",
+        "type",
+        "type_text",
+        "press_key",
+        "launch",
+        "launch_app",
+        "stop",
+        "stop_app",
+        "home",
+        "back",
+    }
+)
+
+
+def list_all_devices() -> dict[str, Any]:
+    """Discover connected Android (ADB) and iOS (pymobiledevice3) devices."""
+    android_devices: list[dict[str, str]] = []
+    try:
+        out = subprocess.check_output(
+            ["adb", "devices", "-l"],
+            text=True,
+            errors="ignore",
+            timeout=10,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.startswith("*") or line.lower().startswith("list of devices"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] in {"device", "offline", "unauthorized", "recovery", "sideload"}:
+                android_devices.append(
+                    {"serial": parts[0], "state": parts[1], "detail": " ".join(parts[2:])}
+                )
+    except (OSError, subprocess.SubprocessError) as exc:
+        android_devices = [{"error": str(exc)}]
+
+    ios_devices: list[dict[str, Any]] = []
+    try:
+        for d in IosDeviceBackend.list_devices(timeout=10.0):
+            ios_devices.append(
+                {
+                    "udid": d.get("Identifier") or d.get("UDID"),
+                    "name": d.get("DeviceName"),
+                    "product_type": d.get("ProductType"),
+                    "ios_version": d.get("ProductVersion"),
+                    "connection": d.get("ConnectionType"),
+                }
+            )
+    except (IosDeviceError, OSError, subprocess.SubprocessError) as exc:
+        ios_devices = [{"error": str(exc)}]
+
+    return {"android": android_devices, "ios": ios_devices}
+
+
+def load_tracker(state_path: Path, platform: str, device_id: str) -> SnapshotTracker:
+    """Load persisted SnapshotTracker and enforce strict (platform, device_id) binding."""
+    norm_plat = platform.strip().lower()
+    norm_dev = device_id.strip()
+    if state_path.exists():
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise StaleSnapshotError(f"State file {state_path} is unreadable: {exc}") from exc
+        if isinstance(data, dict):
+            st_plat = str(data.get("platform") or "").strip().lower()
+            st_dev = str(data.get("device_id") or "").strip()
+            if (st_plat, st_dev) != (norm_plat, norm_dev):
+                raise StaleSnapshotError(
+                    f"State file {state_path} belongs to {st_plat}:{st_dev}, cannot load for {norm_plat}:{norm_dev}"
+                )
+            return SnapshotTracker.from_state_dict(data)
+    return SnapshotTracker(device_id=norm_dev, platform=norm_plat)
+
+
+def save_tracker(state_path: Path, tracker: SnapshotTracker) -> None:
+    """Atomically persist SnapshotTracker JSON state."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(tracker.to_state_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(state_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def make_adapter(
+    platform: str,
+    device_id: str,
+    *,
+    driver: AndroidDriverMode = "u2",
+    wda_port: int = 8100,
+    wda_bundle_id: str | None = None,
+    signing_expires_at: str | None = None,
+    tracker: SnapshotTracker | None = None,
+    lock_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    verify_before_tap: bool = True,
+    allow_unverified_port: bool = False,
+) -> AndroidAdapter | IosAdapter:
+    plat = platform.strip().lower()
+    if plat == "android":
+        return AndroidAdapter(
+            device_id,
+            driver=driver,
+            tracker=tracker,
+            lock_dir=lock_dir,
+            verify_before_tap=verify_before_tap,
+        )
+    if plat == "ios":
+        exp = signing_expires_at or os.environ.get("AGENT_MOBILE_WDA_SIGNING_EXPIRES_AT")
+        bid = wda_bundle_id or os.environ.get("AGENT_MOBILE_WDA_BUNDLE_ID")
+        return IosAdapter(
+            device_id,
+            port=wda_port,
+            wda_bundle_id=bid,
+            signing_expires_at=exp,
+            tracker=tracker,
+            lock_dir=lock_dir,
+            state_dir=state_dir,
+            verify_before_tap=verify_before_tap,
+            allow_unverified_port=allow_unverified_port,
+        )
+    raise InvalidArgsError(f"Unsupported platform {platform!r}; expected 'android' or 'ios'")
+
+
+def batch_requires_write(steps: list[dict[str, Any]]) -> bool:
+    return any(str(s.get("action") or s.get("command") or "").strip().lower() in MUTATING_BATCH_ACTIONS for s in steps)
+
+
+def execute_batch(
+    adapter: AndroidAdapter | IosAdapter,
+    steps: list[dict[str, Any]],
+    *,
+    stop_on_error: bool = True,
+) -> dict[str, Any]:
+    """Execute a multi-step action pipeline within a single live adapter session."""
+    if not isinstance(steps, list) or not steps:
+        raise InvalidArgsError("batch steps must be a non-empty JSON array")
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise InvalidArgsError(f"batch step[{idx}] must be an object")
+        action = str(step.get("action") or step.get("command") or "").strip().lower()
+        if not action:
+            raise InvalidArgsError(f"batch step[{idx}] missing 'action'")
+
+        t0 = time.perf_counter()
+        try:
+            out = _run_single_batch_step(adapter, action, step)
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            step_ok = bool(out.get("ok", True))
+            results.append({"index": idx, "action": action, "ok": step_ok, "ms": ms, "result": out})
+            if not step_ok:
+                all_ok = False
+                if stop_on_error:
+                    break
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            all_ok = False
+            results.append(
+                {
+                    "index": idx,
+                    "action": action,
+                    "ok": False,
+                    "ms": ms,
+                    "error": str(exc),
+                }
+            )
+            if stop_on_error:
+                break
+
+    return {
+        "ok": all_ok,
+        "completed": len(results),
+        "total": len(steps),
+        "steps": results,
+    }
+
+
+def _resolve_batch_snapshot_id(adapter: AndroidAdapter | IosAdapter, raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if raw.strip().lower() == "latest":
+        if adapter.tracker.latest is None:
+            raise StaleSnapshotError("No snapshot captured in session yet for 'latest'")
+        return adapter.tracker.latest.snapshot_id
+    return raw.strip()
+
+
+def _run_single_batch_step(
+    adapter: AndroidAdapter | IosAdapter,
+    action: str,
+    step: dict[str, Any],
+) -> dict[str, Any]:
+    if action == "observe":
+        mode = step.get("mode", "compact")
+        interactive_only = bool(step.get("interactive_only", False))
+        snap, rendered = adapter.observe(mode=mode, interactive_only=interactive_only)
+        return {
+            "ok": True,
+            "snapshot_id": snap.snapshot_id,
+            "generation": snap.generation,
+            "foreground_app": snap.foreground_app,
+            "element_count": len(snap.elements),
+            "text": rendered,
+        }
+
+    if action == "find":
+        snap, matches = adapter.find(
+            text=step.get("text"),
+            exact=bool(step.get("exact", False)),
+            role=step.get("role"),
+            resource_id=step.get("resource_id"),
+            interactive_only=bool(step.get("interactive_only", False)),
+            refresh=bool(step.get("refresh", False)),
+        )
+        return {
+            "ok": True,
+            "snapshot_id": snap.snapshot_id,
+            "count": len(matches),
+            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+        }
+
+    if action == "wait":
+        snap, matches = adapter.wait_for(
+            text=step.get("text"),
+            exact=bool(step.get("exact", False)),
+            role=step.get("role"),
+            resource_id=step.get("resource_id"),
+            app=step.get("app"),
+            gone=bool(step.get("gone", False)),
+            timeout_s=float(step.get("timeout_s", 10.0)),
+            interval_s=float(step.get("interval_s", 0.4)),
+        )
+        return {
+            "ok": True,
+            "snapshot_id": snap.snapshot_id,
+            "foreground_app": snap.foreground_app,
+            "matched": len(matches),
+            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+        }
+
+    if action == "tap":
+        explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
+        if step.get("ref"):
+            raw_ref = str(step["ref"])
+            if raw_ref.lower().startswith("latest:") or raw_ref.lower().startswith("@latest:"):
+                ref_only = raw_ref.split(":", 1)[1]
+                snap_id = _resolve_batch_snapshot_id(adapter, "latest")
+                assert snap_id is not None
+                ref_id = ref_only
+            else:
+                snap_id, ref_id = parse_scoped_ref(raw_ref, explicit_snap)
+            return adapter.tap(ref_id, snap_id).to_dict()
+        if step.get("x") is not None and step.get("y") is not None:
+            if not explicit_snap:
+                raise InvalidArgsError("batch tap with x/y requires snapshot_id (or 'latest')")
+            return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
+        raise InvalidArgsError("batch tap requires 'ref' or ('x' and 'y')")
+
+    if action == "tap_xy":
+        explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
+        if not explicit_snap:
+            raise InvalidArgsError("batch tap_xy requires snapshot_id (or 'latest')")
+        return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
+
+    if action == "long_press":
+        explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
+        raw_ref = str(step.get("ref") or "")
+        if raw_ref.lower().startswith("latest:") or raw_ref.lower().startswith("@latest:"):
+            ref_id = raw_ref.split(":", 1)[1]
+            snap_id = _resolve_batch_snapshot_id(adapter, "latest")
+            assert snap_id is not None
+        else:
+            snap_id, ref_id = parse_scoped_ref(raw_ref, explicit_snap)
+        return adapter.long_press(
+            ref_id, snap_id, duration_ms=int(step.get("duration_ms", 800))
+        ).to_dict()
+
+    if action == "swipe":
+        return adapter.swipe(
+            step["direction"],
+            distance=float(step.get("distance", 0.5)),
+            duration_ms=int(step.get("duration_ms", 300)),
+        ).to_dict()
+
+    if action in {"type", "type_text"}:
+        return adapter.type_text(str(step["text"]), clear=bool(step.get("clear", False))).to_dict()
+
+    if action == "press_key":
+        return adapter.press_key(str(step["key"])).to_dict()
+
+    if action in {"launch", "launch_app"}:
+        return adapter.launch_app(str(step["app"])).to_dict()
+
+    if action in {"stop", "stop_app"}:
+        return adapter.stop_app(str(step["app"])).to_dict()
+
+    if action == "home":
+        return adapter.home().to_dict()
+
+    if action == "back":
+        return adapter.back().to_dict()
+
+    if action == "sleep":
+        ms = max(0, int(step.get("ms", 300)))
+        time.sleep(ms / 1000.0)
+        return {"ok": True, "slept_ms": ms}
+
+    raise InvalidArgsError(f"Unsupported batch action {action!r}")

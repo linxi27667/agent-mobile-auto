@@ -1,0 +1,569 @@
+"""Zero-dependency Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from agent_mobile_auto import __version__
+from agent_mobile_auto.engine import (
+    batch_requires_write,
+    execute_batch,
+    list_all_devices,
+    load_tracker,
+    make_adapter,
+    save_tracker,
+)
+from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError
+from agent_mobile_auto.lease import (
+    DeviceLease,
+    clear_manual_mode,
+    ensure_write_allowed,
+    recover_device,
+    set_manual_mode,
+)
+from agent_mobile_auto.paths import default_state_path
+from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
+from agent_mobile_auto.som import compress_screenshot
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+_DEVICE_PROPS: dict[str, Any] = {
+    "platform": {"type": "string", "enum": ["android", "ios"], "description": "Target mobile OS"},
+    "device": {"type": "string", "description": "Explicit Android ADB serial or iOS UDID"},
+    "driver": {
+        "type": "string",
+        "enum": ["u2", "adb"],
+        "description": "Android backend driver (default: u2)",
+    },
+    "wda_port": {"type": "integer", "description": "Loopback iOS WDA port (default: 8100)"},
+}
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "mobile_devices",
+        "description": "List connected Android (ADB) and iOS (pymobiledevice3) physical devices.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "mobile_doctor",
+        "description": "Check device health, supported capabilities, iOS signing expiry, and exclusive lease status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {**_DEVICE_PROPS},
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_observe",
+        "description": "Capture compact L1 UI tree, L2 semantic diff, or full XML snapshot with scoped refs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "mode": {"type": "string", "enum": ["compact", "diff", "full"], "default": "compact"},
+                "interactive_only": {"type": "boolean", "default": False},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_find",
+        "description": "Search UI elements by text, role, or resource_id and return scoped refs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "text": {"type": "string"},
+                "exact": {"type": "boolean", "default": False},
+                "role": {"type": "string"},
+                "resource_id": {"type": "string"},
+                "interactive_only": {"type": "boolean", "default": False},
+                "refresh": {"type": "boolean", "default": True},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_wait",
+        "description": "Poll UI until a matching element or foreground app appears (or disappears when gone=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "text": {"type": "string"},
+                "exact": {"type": "boolean", "default": False},
+                "role": {"type": "string"},
+                "resource_id": {"type": "string"},
+                "app": {"type": "string"},
+                "gone": {"type": "boolean", "default": False},
+                "timeout_s": {"type": "number", "default": 10.0},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_screenshot",
+        "description": "Capture raw or Set-of-Mark (SoM) annotated screenshot and return image content directly to VLM.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "som": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Overlay numbered [eXX] Set-of-Mark bounding boxes",
+                },
+                "interactive_only": {"type": "boolean", "default": True},
+                "max_width": {"type": "integer", "description": "Optional resize width (e.g. 720) to save vision tokens"},
+                "format": {"type": "string", "enum": ["PNG", "JPEG", "WEBP"], "default": "PNG"},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_tap",
+        "description": "Tap a scoped element ref (e.g. '@snap-1-0001:e03') or coordinate bound to snapshot_id, with pre-tap freshness verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "ref": {"type": "string", "description": "Scoped ref '@<snapshot_id>:e01' or ref + snapshot_id"},
+                "snapshot_id": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_long_press",
+        "description": "Long-press a scoped element ref bound to snapshot_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "ref": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "duration_ms": {"type": "integer", "default": 800},
+            },
+            "required": ["platform", "device", "ref"],
+        },
+    },
+    {
+        "name": "mobile_swipe",
+        "description": "Swipe screen in direction up/down/left/right.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "distance": {"type": "number", "default": 0.5},
+                "duration_ms": {"type": "integer", "default": 300},
+            },
+            "required": ["platform", "device", "direction"],
+        },
+    },
+    {
+        "name": "mobile_type",
+        "description": "Type Unicode/CJK text into the focused input field (preserves Android IME).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "text": {"type": "string"},
+                "clear": {"type": "boolean", "default": False},
+            },
+            "required": ["platform", "device", "text"],
+        },
+    },
+    {
+        "name": "mobile_press_key",
+        "description": "Press a device key (home, back, enter, delete, volume_up, volume_down).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "key": {"type": "string"},
+            },
+            "required": ["platform", "device", "key"],
+        },
+    },
+    {
+        "name": "mobile_app",
+        "description": "Launch, stop, or list installed applications on the target device.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "action": {"type": "string", "enum": ["launch", "stop", "list"]},
+                "app": {"type": "string", "description": "Android package or iOS bundle ID (required for launch/stop)"},
+            },
+            "required": ["platform", "device", "action"],
+        },
+    },
+    {
+        "name": "mobile_lease",
+        "description": "Inspect device lease status, set/release manual human takeover lock, or run isolated device recovery.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "enum": ["android", "ios"]},
+                "device": {"type": "string"},
+                "action": {"type": "string", "enum": ["status", "manual", "release", "recover"], "default": "status"},
+                "owner": {"type": "string", "default": "human"},
+                "task": {"type": "string", "default": "manual-takeover"},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_batch",
+        "description": "Execute a multi-step action sequence in one live session and lease (supports 'latest:e01' ref binding).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Ordered list of step objects, each with an 'action' key",
+                },
+                "stop_on_error": {"type": "boolean", "default": True},
+            },
+            "required": ["platform", "device", "steps"],
+        },
+    },
+]
+
+
+class MobileMcpServer:
+    """Stateless-friendly JSON-RPC 2.0 MCP server delegating to agent-mobile-auto."""
+
+    def __init__(
+        self,
+        *,
+        lock_dir: Path | str | None = None,
+        state_dir: Path | str | None = None,
+    ) -> None:
+        self.lock_dir = lock_dir
+        self.state_dir = state_dir
+
+    def _adapter_and_state(self, args: dict[str, Any]) -> tuple[Any, Path]:
+        platform = str(args["platform"]).strip().lower()
+        device = str(args["device"]).strip()
+        state_path = default_state_path(platform, device, state_dir=self.state_dir)
+        tracker = load_tracker(state_path, platform, device)
+        adapter = make_adapter(
+            platform,
+            device,
+            driver=args.get("driver", "u2"),
+            wda_port=int(args.get("wda_port", 8100)),
+            tracker=tracker,
+            lock_dir=self.lock_dir,
+            state_dir=self.state_dir,
+        )
+        return adapter, state_path
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        args = arguments or {}
+        try:
+            content = self._dispatch_tool(name, args)
+            return {"content": content, "isError": False}
+        except Exception as exc:
+            env = Envelope.failure(name, exc)
+            return {
+                "content": [{"type": "text", "text": json.dumps(env.to_dict(), ensure_ascii=False, indent=2)}],
+                "isError": True,
+            }
+
+    def _text_block(self, env: Envelope) -> list[dict[str, Any]]:
+        return [{"type": "text", "text": json.dumps(env.to_dict(), ensure_ascii=False, indent=2)}]
+
+    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+        if name == "mobile_devices":
+            return self._text_block(Envelope.success(name, list_all_devices()))
+
+        if name == "mobile_lease":
+            plat = str(args["platform"])
+            dev = str(args["device"])
+            act = str(args.get("action", "status")).lower()
+            if act == "manual":
+                meta = set_manual_mode(
+                    plat, dev, owner=str(args.get("owner", "human")), task=str(args.get("task", "manual-takeover")), lock_dir=self.lock_dir
+                )
+                return self._text_block(Envelope.success(name, {"mode": "manual", "lease": meta}))
+            if act == "release":
+                res = clear_manual_mode(plat, dev, lock_dir=self.lock_dir)
+                return self._text_block(Envelope.success(name, res))
+            if act == "recover":
+                res = recover_device(plat, dev, lock_dir=self.lock_dir)
+                return self._text_block(Envelope.success(name, res))
+            st = DeviceLease(plat, dev, lock_dir=self.lock_dir).status()
+            return self._text_block(Envelope.success(name, st))
+
+        adapter, state_path = self._adapter_and_state(args)
+
+        if name == "mobile_doctor":
+            try:
+                hc = adapter.health_check()
+                lease_st = DeviceLease(adapter.platform, adapter.device_id, lock_dir=self.lock_dir).status()
+                return self._text_block(
+                    Envelope.success(
+                        name,
+                        {
+                            "platform": adapter.platform,
+                            "device_id": adapter.device_id,
+                            "health": hc,
+                            "capabilities": adapter.get_capabilities(),
+                            "lease": lease_st,
+                        },
+                    )
+                )
+            finally:
+                adapter.close()
+
+        if name == "mobile_observe":
+            try:
+                adapter.connect()
+                snap, rendered = adapter.observe(
+                    mode=args.get("mode", "compact"),
+                    interactive_only=bool(args.get("interactive_only", False)),
+                )
+                save_tracker(state_path, adapter.tracker)
+                return self._text_block(
+                    Envelope.success(
+                        name,
+                        {
+                            "snapshot_id": snap.snapshot_id,
+                            "generation": snap.generation,
+                            "foreground_app": snap.foreground_app,
+                            "orientation": snap.orientation,
+                            "screen_size": list(snap.screen_size),
+                            "element_count": len(snap.elements),
+                            "rendered": rendered,
+                        },
+                    )
+                )
+            finally:
+                adapter.close()
+
+        if name == "mobile_find":
+            try:
+                adapter.connect()
+                snap, matches = adapter.find(
+                    text=args.get("text"),
+                    exact=bool(args.get("exact", False)),
+                    role=args.get("role"),
+                    resource_id=args.get("resource_id"),
+                    interactive_only=bool(args.get("interactive_only", False)),
+                    refresh=bool(args.get("refresh", True)),
+                )
+                save_tracker(state_path, adapter.tracker)
+                return self._text_block(
+                    Envelope.success(
+                        name,
+                        {
+                            "snapshot_id": snap.snapshot_id,
+                            "count": len(matches),
+                            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+                        },
+                    )
+                )
+            finally:
+                adapter.close()
+
+        if name == "mobile_wait":
+            try:
+                adapter.connect()
+                snap, matches = adapter.wait_for(
+                    text=args.get("text"),
+                    exact=bool(args.get("exact", False)),
+                    role=args.get("role"),
+                    resource_id=args.get("resource_id"),
+                    app=args.get("app"),
+                    gone=bool(args.get("gone", False)),
+                    timeout_s=float(args.get("timeout_s", 10.0)),
+                )
+                save_tracker(state_path, adapter.tracker)
+                return self._text_block(
+                    Envelope.success(
+                        name,
+                        {
+                            "snapshot_id": snap.snapshot_id,
+                            "foreground_app": snap.foreground_app,
+                            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+                        },
+                    )
+                )
+            finally:
+                adapter.close()
+
+        if name == "mobile_screenshot":
+            try:
+                adapter.connect()
+                fmt = str(args.get("format", "PNG")).upper()
+                mime = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(fmt, "image/png")
+                max_w = args.get("max_width")
+                if bool(args.get("som", False)):
+                    snap, img_bytes, marks = adapter.screenshot_som(
+                        interactive_only=bool(args.get("interactive_only", True)),
+                        max_width=int(max_w) if max_w else None,
+                        image_format=fmt,  # type: ignore[arg-type]
+                    )
+                    save_tracker(state_path, adapter.tracker)
+                    meta = {
+                        "snapshot_id": snap.snapshot_id,
+                        "foreground_app": snap.foreground_app,
+                        "som": True,
+                        "mark_count": len(marks),
+                        "marks": marks,
+                        "bytes": len(img_bytes),
+                    }
+                else:
+                    raw = adapter.screenshot()
+                    img_bytes = (
+                        compress_screenshot(raw, max_width=int(max_w) if max_w else None, image_format=fmt)  # type: ignore[arg-type]
+                        if (max_w or fmt != "PNG")
+                        else raw
+                    )
+                    meta = {"som": False, "bytes": len(img_bytes)}
+                return [
+                    {"type": "text", "text": json.dumps(Envelope.success(name, meta).to_dict(), ensure_ascii=False)},
+                    {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": mime},
+                ]
+            finally:
+                adapter.close()
+
+        if name == "mobile_app" and str(args.get("action", "")).lower() == "list":
+            try:
+                adapter.connect()
+                apps = adapter.list_apps()
+                return self._text_block(Envelope.success(name, {"count": len(apps), "apps": apps}))
+            finally:
+                adapter.close()
+
+        # Mutating tools require exclusive DeviceLease
+        needs_lease = True
+        if name == "mobile_batch":
+            steps = args.get("steps", [])
+            needs_lease = batch_requires_write(steps if isinstance(steps, list) else [])
+
+        lease = (
+            ensure_write_allowed(adapter.platform, adapter.device_id, task=f"mcp:{name}", lock_dir=self.lock_dir)
+            if needs_lease
+            else None
+        )
+        try:
+            adapter.connect()
+            if name == "mobile_tap":
+                if args.get("ref"):
+                    snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
+                    res = adapter.tap(ref_id, snap_id)
+                elif args.get("x") is not None and args.get("y") is not None and args.get("snapshot_id"):
+                    res = adapter.tap_xy(int(args["x"]), int(args["y"]), str(args["snapshot_id"]))
+                else:
+                    raise InvalidArgsError("mobile_tap requires 'ref' or ('x', 'y', 'snapshot_id')")
+                data = res.to_dict()
+            elif name == "mobile_long_press":
+                snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
+                data = adapter.long_press(ref_id, snap_id, duration_ms=int(args.get("duration_ms", 800))).to_dict()
+            elif name == "mobile_swipe":
+                data = adapter.swipe(
+                    args["direction"],
+                    distance=float(args.get("distance", 0.5)),
+                    duration_ms=int(args.get("duration_ms", 300)),
+                ).to_dict()
+            elif name == "mobile_type":
+                data = adapter.type_text(str(args["text"]), clear=bool(args.get("clear", False))).to_dict()
+            elif name == "mobile_press_key":
+                data = adapter.press_key(str(args["key"])).to_dict()
+            elif name == "mobile_app":
+                act = str(args["action"]).lower()
+                app_id = str(args.get("app") or "").strip()
+                if not app_id:
+                    raise InvalidArgsError(f"mobile_app action={act!r} requires 'app'")
+                data = (adapter.launch_app(app_id) if act == "launch" else adapter.stop_app(app_id)).to_dict()
+            elif name == "mobile_batch":
+                data = execute_batch(adapter, args["steps"], stop_on_error=bool(args.get("stop_on_error", True)))
+            else:
+                raise InvalidArgsError(f"Unknown MCP tool: {name!r}")
+
+            save_tracker(state_path, adapter.tracker)
+            return self._text_block(Envelope.success(name, data))
+        finally:
+            try:
+                adapter.close()
+            finally:
+                if lease is not None:
+                    lease.release()
+
+    def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        method = msg.get("method")
+        req_id = msg.get("id")
+
+        if method == "notifications/initialized":
+            return None
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "agent-mobile-auto", "version": __version__},
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+        if method == "tools/call":
+            params = msg.get("params") or {}
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") or {}
+            result = self.call_tool(tool_name, tool_args if isinstance(tool_args, dict) else {})
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+        if req_id is None:
+            return None
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(self) -> int:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+            else:
+                try:
+                    resp = self.handle_message(msg) if isinstance(msg, dict) else None
+                except MobileAutoError as exc:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id") if isinstance(msg, dict) else None,
+                        "error": {"code": -32000, "message": str(exc)},
+                    }
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+        return 0
