@@ -7,6 +7,7 @@ import re
 import subprocess
 from typing import Any
 
+from agent_mobile_auto.backends.scrcpy_control import ScrcpyControlChannel
 from agent_mobile_auto.paths import resolve_adb_exe
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -47,6 +48,9 @@ class AndroidU2Backend:
         self._cached_ime_installed: bool | None = None
         self._prefer_adb_input: bool = False
         self._prefer_adb_screenshot: bool = False
+        self._cached_screen_size: tuple[int, int] | None = None
+        self._scrcpy: ScrcpyControlChannel | None = ScrcpyControlChannel(self.serial)
+        self._scrcpy_failed: bool = False
 
     def shell(self, cmdargs: str | list[str], timeout: float | None = None) -> str:
         eff_timeout = self.command_timeout if timeout is None else float(timeout)
@@ -134,16 +138,53 @@ class AndroidU2Backend:
             raise RuntimeError(f"adb shell {' '.join(args)} failed (rc={res.returncode}): {res.stderr.strip()}")
         return (res.stdout or "").strip()
 
+    def _screen_size(self) -> tuple[int, int]:
+        if self._cached_screen_size is not None:
+            return self._cached_screen_size
+        info = self.info()
+        w = int(info.get("displayWidth") or 1080)
+        h = int(info.get("displayHeight") or 2400)
+        self._cached_screen_size = (w, h)
+        return self._cached_screen_size
+
+    def _try_scrcpy_tap(self, x: int, y: int) -> bool:
+        if self._scrcpy_failed or self._scrcpy is None or not self._scrcpy.is_available:
+            return False
+        try:
+            w, h = self._screen_size()
+            self._scrcpy.tap(x, y, w, h)
+            return True
+        except Exception:
+            self._scrcpy_failed = True
+            self._scrcpy.close()
+            return False
+
+    def _try_scrcpy_swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float) -> bool:
+        if self._scrcpy_failed or self._scrcpy is None or not self._scrcpy.is_available:
+            return False
+        try:
+            w, h = self._screen_size()
+            self._scrcpy.swipe(x1, y1, x2, y2, w, h, duration_s=duration)
+            return True
+        except Exception:
+            self._scrcpy_failed = True
+            self._scrcpy.close()
+            return False
+
     def tap_xy(self, x: int, y: int) -> None:
         ix, iy = int(x), int(y)
         if self._prefer_adb_input:
+            if self._try_scrcpy_tap(ix, iy):
+                return
             self._adb_shell(["input", "tap", str(ix), str(iy)])
             return
         try:
             self.device.click(ix, iy)
         except Exception:
-            # App/ROM blocked UiAutomation injection (e.g. WeChat on OriginOS) -> latch fast ADB socket path
+            # App/ROM blocked UiAutomation injection (e.g. WeChat on OriginOS) -> latch fast path
             self._prefer_adb_input = True
+            if self._try_scrcpy_tap(ix, iy):
+                return
             self._adb_shell(["input", "tap", str(ix), str(iy)])
 
     def long_click(self, x: int, y: int, duration: float = 0.8) -> None:
@@ -162,12 +203,16 @@ class AndroidU2Backend:
         ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
         ms = max(50, int(float(duration) * 1000))
         if self._prefer_adb_input:
+            if self._try_scrcpy_swipe(ix1, iy1, ix2, iy2, float(duration)):
+                return
             self._adb_shell(["input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(ms)])
             return
         try:
             self.device.swipe(ix1, iy1, ix2, iy2, duration=float(duration))
         except Exception:
             self._prefer_adb_input = True
+            if self._try_scrcpy_swipe(ix1, iy1, ix2, iy2, float(duration)):
+                return
             self._adb_shell(["input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(ms)])
 
     def _restore_ime(self, orig_ime: str) -> None:
@@ -368,6 +413,8 @@ class AndroidU2Backend:
         }
 
     def close(self) -> None:
+        if self._scrcpy is not None:
+            self._scrcpy.close()
         dev = self.device
         self.device = None
         if dev is not None:

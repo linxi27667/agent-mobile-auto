@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto import __version__
+from agent_mobile_auto.daemon import SessionPool
 from agent_mobile_auto.engine import (
     batch_requires_write,
     execute_batch,
     list_all_devices,
-    load_tracker,
     make_adapter,
     save_tracker,
 )
@@ -32,7 +32,6 @@ from agent_mobile_auto.lease import (
     set_manual_mode,
 )
 from agent_mobile_auto.locators import is_semantic_locator
-from agent_mobile_auto.paths import default_state_path
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
@@ -291,7 +290,7 @@ TOOLS: list[dict[str, Any]] = [
 
 
 class MobileMcpServer:
-    """Stateless-friendly JSON-RPC 2.0 MCP server delegating to agent-mobile-auto."""
+    """JSON-RPC 2.0 MCP server with warm in-process SessionPool for low-latency tool calls."""
 
     def __init__(
         self,
@@ -301,22 +300,21 @@ class MobileMcpServer:
     ) -> None:
         self.lock_dir = lock_dir
         self.state_dir = state_dir
+        self.pool = SessionPool(
+            lock_dir=lock_dir,
+            state_dir=state_dir,
+            adapter_factory=lambda *a, **kw: make_adapter(*a, **kw),
+        )
 
     def _adapter_and_state(self, args: dict[str, Any]) -> tuple[Any, Path]:
         platform = str(args["platform"]).strip().lower()
         device = str(args["device"]).strip()
-        state_path = default_state_path(platform, device, state_dir=self.state_dir)
-        tracker = load_tracker(state_path, platform, device)
-        adapter = make_adapter(
+        return self.pool.get(
             platform,
             device,
-            driver=args.get("driver", "u2"),
+            driver=str(args.get("driver", "u2")),
             wda_port=int(args.get("wda_port", 8100)),
-            tracker=tracker,
-            lock_dir=self.lock_dir,
-            state_dir=self.state_dir,
         )
-        return adapter, state_path
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = arguments or {}
@@ -369,6 +367,7 @@ class MobileMcpServer:
                 res = clear_manual_mode(plat, dev, lock_dir=self.lock_dir)
                 return self._text_block(Envelope.success(name, res))
             if act == "recover":
+                self.pool.drop(plat, dev)
                 res = recover_device(plat, dev, lock_dir=self.lock_dir)
                 return self._text_block(Envelope.success(name, res))
             st = DeviceLease(plat, dev, lock_dir=self.lock_dir).status()
@@ -377,149 +376,126 @@ class MobileMcpServer:
         adapter, state_path = self._adapter_and_state(args)
 
         if name == "mobile_doctor":
-            try:
-                hc = adapter.health_check()
-                lease_st = DeviceLease(adapter.platform, adapter.device_id, lock_dir=self.lock_dir).status()
-                return self._text_block(
-                    Envelope.success(
-                        name,
-                        {
-                            "platform": adapter.platform,
-                            "device_id": adapter.device_id,
-                            "health": hc,
-                            "capabilities": adapter.get_capabilities(),
-                            "lease": lease_st,
-                        },
-                    )
+            hc = adapter.health_check()
+            lease_st = DeviceLease(adapter.platform, adapter.device_id, lock_dir=self.lock_dir).status()
+            return self._text_block(
+                Envelope.success(
+                    name,
+                    {
+                        "platform": adapter.platform,
+                        "device_id": adapter.device_id,
+                        "health": hc,
+                        "capabilities": adapter.get_capabilities(),
+                        "lease": lease_st,
+                    },
                 )
-            finally:
-                adapter.close()
+            )
 
         if name == "mobile_observe":
-            try:
-                adapter.connect()
-                snap, rendered = adapter.observe(
-                    mode=args.get("mode", "compact"),
-                    interactive_only=bool(args.get("interactive_only", False)),
+            snap, rendered = adapter.observe(
+                mode=args.get("mode", "compact"),
+                interactive_only=bool(args.get("interactive_only", False)),
+            )
+            save_tracker(state_path, adapter.tracker)
+            return self._text_block(
+                Envelope.success(
+                    name,
+                    {
+                        "snapshot_id": snap.snapshot_id,
+                        "generation": snap.generation,
+                        "foreground_app": snap.foreground_app,
+                        "orientation": snap.orientation,
+                        "screen_size": list(snap.screen_size),
+                        "element_count": len(snap.elements),
+                        "rendered": rendered,
+                    },
                 )
-                save_tracker(state_path, adapter.tracker)
-                return self._text_block(
-                    Envelope.success(
-                        name,
-                        {
-                            "snapshot_id": snap.snapshot_id,
-                            "generation": snap.generation,
-                            "foreground_app": snap.foreground_app,
-                            "orientation": snap.orientation,
-                            "screen_size": list(snap.screen_size),
-                            "element_count": len(snap.elements),
-                            "rendered": rendered,
-                        },
-                    )
-                )
-            finally:
-                adapter.close()
+            )
 
         if name == "mobile_find":
-            try:
-                adapter.connect()
-                if args.get("locator") and is_semantic_locator(str(args["locator"])):
-                    snap, matches = adapter.find_locator(
-                        str(args["locator"]),
-                        refresh=bool(args.get("refresh", True)),
-                    )
-                else:
-                    snap, matches = adapter.find(
-                        text=args.get("text"),
-                        exact=bool(args.get("exact", False)),
-                        role=args.get("role"),
-                        resource_id=args.get("resource_id"),
-                        interactive_only=bool(args.get("interactive_only", False)),
-                        refresh=bool(args.get("refresh", True)),
-                    )
-                save_tracker(state_path, adapter.tracker)
-                return self._text_block(
-                    Envelope.success(
-                        name,
-                        {
-                            "snapshot_id": snap.snapshot_id,
-                            "count": len(matches),
-                            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
-                        },
-                    )
+            if args.get("locator") and is_semantic_locator(str(args["locator"])):
+                snap, matches = adapter.find_locator(
+                    str(args["locator"]),
+                    refresh=bool(args.get("refresh", True)),
                 )
-            finally:
-                adapter.close()
-
-        if name == "mobile_wait":
-            try:
-                adapter.connect()
-                snap, matches = adapter.wait_for(
+            else:
+                snap, matches = adapter.find(
                     text=args.get("text"),
                     exact=bool(args.get("exact", False)),
                     role=args.get("role"),
                     resource_id=args.get("resource_id"),
-                    app=args.get("app"),
-                    gone=bool(args.get("gone", False)),
-                    timeout_s=float(args.get("timeout_s", 10.0)),
+                    interactive_only=bool(args.get("interactive_only", False)),
+                    refresh=bool(args.get("refresh", True)),
                 )
-                save_tracker(state_path, adapter.tracker)
-                return self._text_block(
-                    Envelope.success(
-                        name,
-                        {
-                            "snapshot_id": snap.snapshot_id,
-                            "foreground_app": snap.foreground_app,
-                            "matches": [m.to_dict(snap.snapshot_id) for m in matches],
-                        },
-                    )
+            save_tracker(state_path, adapter.tracker)
+            return self._text_block(
+                Envelope.success(
+                    name,
+                    {
+                        "snapshot_id": snap.snapshot_id,
+                        "count": len(matches),
+                        "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+                    },
                 )
-            finally:
-                adapter.close()
+            )
 
-        if name == "mobile_screenshot":
-            try:
-                adapter.connect()
-                fmt = str(args.get("format", "PNG")).upper()
-                mime = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(fmt, "image/png")
-                max_w = args.get("max_width")
-                if bool(args.get("som", False)):
-                    snap, img_bytes, marks = adapter.screenshot_som(
-                        interactive_only=bool(args.get("interactive_only", True)),
-                        max_width=int(max_w) if max_w else None,
-                        image_format=fmt,  # type: ignore[arg-type]
-                    )
-                    save_tracker(state_path, adapter.tracker)
-                    meta = {
+        if name == "mobile_wait":
+            snap, matches = adapter.wait_for(
+                text=args.get("text"),
+                exact=bool(args.get("exact", False)),
+                role=args.get("role"),
+                resource_id=args.get("resource_id"),
+                app=args.get("app"),
+                gone=bool(args.get("gone", False)),
+                timeout_s=float(args.get("timeout_s", 10.0)),
+            )
+            save_tracker(state_path, adapter.tracker)
+            return self._text_block(
+                Envelope.success(
+                    name,
+                    {
                         "snapshot_id": snap.snapshot_id,
                         "foreground_app": snap.foreground_app,
-                        "som": True,
-                        "mark_count": len(marks),
-                        "marks": marks,
-                        "bytes": len(img_bytes),
-                    }
-                else:
-                    raw = adapter.screenshot()
-                    img_bytes = (
-                        compress_screenshot(raw, max_width=int(max_w) if max_w else None, image_format=fmt)  # type: ignore[arg-type]
-                        if (max_w or fmt != "PNG")
-                        else raw
-                    )
-                    meta = {"som": False, "bytes": len(img_bytes)}
-                return [
-                    {"type": "text", "text": json.dumps(Envelope.success(name, meta).to_dict(), ensure_ascii=False)},
-                    {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": mime},
-                ]
-            finally:
-                adapter.close()
+                        "matches": [m.to_dict(snap.snapshot_id) for m in matches],
+                    },
+                )
+            )
+
+        if name == "mobile_screenshot":
+            fmt = str(args.get("format", "PNG")).upper()
+            mime = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(fmt, "image/png")
+            max_w = args.get("max_width")
+            if bool(args.get("som", False)):
+                snap, img_bytes, marks = adapter.screenshot_som(
+                    interactive_only=bool(args.get("interactive_only", True)),
+                    max_width=int(max_w) if max_w else None,
+                    image_format=fmt,  # type: ignore[arg-type]
+                )
+                save_tracker(state_path, adapter.tracker)
+                meta = {
+                    "snapshot_id": snap.snapshot_id,
+                    "foreground_app": snap.foreground_app,
+                    "som": True,
+                    "mark_count": len(marks),
+                    "marks": marks,
+                    "bytes": len(img_bytes),
+                }
+            else:
+                raw = adapter.screenshot()
+                img_bytes = (
+                    compress_screenshot(raw, max_width=int(max_w) if max_w else None, image_format=fmt)  # type: ignore[arg-type]
+                    if (max_w or fmt != "PNG")
+                    else raw
+                )
+                meta = {"som": False, "bytes": len(img_bytes)}
+            return [
+                {"type": "text", "text": json.dumps(Envelope.success(name, meta).to_dict(), ensure_ascii=False)},
+                {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": mime},
+            ]
 
         if name == "mobile_app" and str(args.get("action", "")).lower() == "list":
-            try:
-                adapter.connect()
-                apps = adapter.list_apps()
-                return self._text_block(Envelope.success(name, {"count": len(apps), "apps": apps}))
-            finally:
-                adapter.close()
+            apps = adapter.list_apps()
+            return self._text_block(Envelope.success(name, {"count": len(apps), "apps": apps}))
 
         # Mutating tools require exclusive DeviceLease
         needs_lease = True
@@ -533,7 +509,6 @@ class MobileMcpServer:
             else None
         )
         try:
-            adapter.connect()
             if name == "mobile_tap":
                 before_png = adapter.screenshot() if bool(args.get("verify_frame_change", False)) else None
                 if args.get("locator"):
@@ -589,11 +564,8 @@ class MobileMcpServer:
             save_tracker(state_path, adapter.tracker)
             return self._text_block(Envelope.success(name, data))
         finally:
-            try:
-                adapter.close()
-            finally:
-                if lease is not None:
-                    lease.release()
+            if lease is not None:
+                lease.release()
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         method = msg.get("method")
@@ -636,28 +608,31 @@ class MobileMcpServer:
         }
 
     def serve_stdio(self) -> int:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
-            else:
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
                 try:
-                    resp = self.handle_message(msg) if isinstance(msg, dict) else None
-                except MobileAutoError as exc:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
                     resp = {
                         "jsonrpc": "2.0",
-                        "id": msg.get("id") if isinstance(msg, dict) else None,
-                        "error": {"code": -32000, "message": str(exc)},
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
                     }
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-        return 0
+                else:
+                    try:
+                        resp = self.handle_message(msg) if isinstance(msg, dict) else None
+                    except MobileAutoError as exc:
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id") if isinstance(msg, dict) else None,
+                            "error": {"code": -32000, "message": str(exc)},
+                        }
+                if resp is not None:
+                    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+            return 0
+        finally:
+            self.pool.close_all()

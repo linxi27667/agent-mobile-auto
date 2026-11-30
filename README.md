@@ -36,6 +36,7 @@
 | **iOS Loopback 安全边界** | WDA 强制仅限 `127.0.0.1` / `localhost`，执行端口-UDID-iOS 版本 fail-closed 归属校验与 7 天免费签名到期预警，`back()` 显式返回 `UNSUPPORTED_ACTION` |
 | **语义定位器 + App `learnings/` + Code-First `exec`（v0.2 ego-lite 范式）** | 支持 `role:Button[name="微信"]`、`text~="Wi-Fi"`、`id:search_bar >> nth=0`；按 App 包名自动加载 `learnings/` 避坑经验（如微信自动切 Socket+剪贴板快路径）；`agent-mobile exec` 单会话执行带 `if/for` 分支的受控 Python 片段，把 8 轮交互压成 1 轮 |
 | **归一化坐标 + 画面感知哈希 Diff + Deep-Link** | 支持 `--rx / --ry`（`0.0–1.0`）跨分辨率通吃、Pillow 64-bit dHash 动作后验画面变化（`--verify-frame-change`），以及 `open-url` Deep-Link / Android Intent 直达内页 |
+| **零副作用热连接 Daemon + MCP 共享连接池（v0.3）** | 严格仅绑 `127.0.0.1` + Bearer Token + 空闲 15 分钟自动退出的本机常驻 Daemon，复用热设备连接与缓存消除 CLI 冷启动；MCP Server 内置同款 `SessionPool`；可选零录屏发热的 `scrcpy` 纯 Control Socket（`video=false audio=false`）实现 `<15ms` 触摸注入 |
 | **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`）；内置零依赖 stdio MCP Server（17 个 `mobile_*` 工具） |
 
 ---
@@ -128,7 +129,12 @@ uv run agent-mobile learnings show com.tencent.mm
 # 8. 等待某个文本或应用出现（支持 --gone 等待消失）
 uv run agent-mobile wait --platform android --device <SERIAL> --text "已连接" --timeout 10
 
-# 9. 人工接管手机（阻塞所有 AI 写入并作废旧快照）/ 释放 / 单设备隔离恢复
+# 10. 启动零副作用热连接 Daemon（可选，CLI 自动复用热连接，空闲 15 分钟自动退出）
+uv run agent-mobile daemon start
+uv run agent-mobile daemon status
+uv run agent-mobile daemon stop
+
+# 11. 人工接管手机（阻塞所有 AI 写入并作废旧快照）/ 释放 / 单设备隔离恢复
 uv run agent-mobile lease --platform android --device <SERIAL> --manual
 uv run agent-mobile lease --platform android --device <SERIAL> --release
 uv run agent-mobile lease --platform android --device <SERIAL> --recover

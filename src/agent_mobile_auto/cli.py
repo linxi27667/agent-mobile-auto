@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto import __version__
+from agent_mobile_auto.daemon import (
+    DEFAULT_IDLE_TIMEOUT_S,
+    MobileDaemon,
+    call_daemon,
+    spawn_detached_daemon,
+)
 from agent_mobile_auto.engine import (
     adb_connect,
     adb_mdns_services,
@@ -67,6 +73,7 @@ def _add_device_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--state", type=Path, default=None, help="Optional snapshot tracker state JSON path")
     p.add_argument("--lock-dir", type=Path, default=None, help="Optional exclusive lease lock directory")
     p.add_argument("--no-pre-tap-verify", action="store_true", help="Skip live pre-tap freshness check")
+    p.add_argument("--no-daemon", action="store_true", help="Bypass running local daemon and connect directly")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -219,9 +226,135 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--lock-dir", type=Path, default=None)
     p_mcp.add_argument("--state-dir", type=Path, default=None)
 
+    p_daemon = sub.add_parser("daemon", help="Manage loopback hot-connection daemon (zero idle overhead)")
+    d_sub = p_daemon.add_subparsers(dest="daemon_cmd", required=True)
+    p_dstart = d_sub.add_parser("start", help="Start detached background daemon on 127.0.0.1")
+    p_dstart.add_argument("--port", type=int, default=0)
+    p_dstart.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_S)
+    p_dstart.add_argument("--data-dir", type=Path, default=None)
+    p_dstop = d_sub.add_parser("stop", help="Stop running background daemon")
+    p_dstop.add_argument("--data-dir", type=Path, default=None)
+    p_dstat = d_sub.add_parser("status", help="Inspect running background daemon status and warm sessions")
+    p_dstat.add_argument("--data-dir", type=Path, default=None)
+    p_dserve = d_sub.add_parser("serve", help="Run daemon in foreground (used internally by 'daemon start')")
+    p_dserve.add_argument("--port", type=int, default=0)
+    p_dserve.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_S)
+    p_dserve.add_argument("--data-dir", type=Path, default=None)
+
     sub.add_parser("skill", help="Print the built-in AI Agent SKILL.md playbook")
 
     return parser
+
+
+def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
+    """Transparently reuse a running loopback daemon when using default state/lock paths."""
+    if getattr(args, "no_daemon", False):
+        return None
+    if getattr(args, "lock_dir", None) is not None or getattr(args, "state", None) is not None:
+        return None
+    params: dict[str, Any] = {
+        "platform": args.platform,
+        "device": args.device,
+        "driver": args.driver,
+        "wda_port": args.wda_port,
+        "wda_bundle_id": args.wda_bundle_id,
+        "signing_expires_at": args.signing_expires_at,
+        "verify_before_tap": not args.no_pre_tap_verify,
+    }
+    if cmd == "observe":
+        params.update({"mode": args.mode, "interactive_only": args.interactive})
+    elif cmd == "find":
+        params.update(
+            {
+                "locator": args.locator,
+                "text": args.text,
+                "exact": args.exact,
+                "role": args.role,
+                "resource_id": args.resource_id,
+                "interactive_only": args.interactive,
+                "refresh": not args.no_refresh,
+            }
+        )
+    elif cmd == "wait":
+        params.update(
+            {
+                "text": args.text,
+                "exact": args.exact,
+                "role": args.role,
+                "resource_id": args.resource_id,
+                "app": args.app,
+                "gone": args.gone,
+                "timeout_s": args.timeout,
+                "interval_s": args.interval,
+            }
+        )
+    elif cmd == "screenshot":
+        params.update(
+            {
+                "out": str(args.out.resolve()) if args.out is not None else None,
+                "som": args.som,
+                "interactive_only": not args.all_elements,
+                "max_width": args.max_width,
+                "format": args.format,
+            }
+        )
+    elif cmd == "tap":
+        params.update(
+            {
+                "target": args.target,
+                "ref": args.ref,
+                "snapshot_id": args.snapshot_id,
+                "x": args.x,
+                "y": args.y,
+                "rx": args.rx,
+                "ry": args.ry,
+                "verify_frame_change": args.verify_frame_change,
+            }
+        )
+    elif cmd == "long-press":
+        params.update(
+            {
+                "target": args.target,
+                "ref": args.ref,
+                "snapshot_id": args.snapshot_id,
+                "duration_ms": args.duration_ms,
+            }
+        )
+    elif cmd == "swipe":
+        params.update({"direction": args.direction, "distance": args.distance, "duration_ms": args.duration_ms})
+    elif cmd == "type":
+        text_val = sys.stdin.read() if args.stdin else args.text
+        if text_val is None:
+            return None
+        params.update({"text": text_val, "clear": args.clear})
+    elif cmd == "press-key":
+        params.update({"key": args.key})
+    elif cmd in {"launch", "stop"}:
+        params.update({"app": args.app})
+    elif cmd == "open-url":
+        params.update({"url": args.url, "app": args.app})
+    elif cmd == "batch":
+        raw_batch = args.file.read_text(encoding="utf-8") if args.file else (sys.stdin.read() if args.stdin else "")
+        if not raw_batch.strip():
+            return None
+        parsed = json.loads(raw_batch)
+        steps = parsed["steps"] if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list) else parsed
+        params.update({"steps": steps, "stop_on_error": not args.continue_on_error})
+    elif cmd == "exec":
+        snippet = args.file.read_text(encoding="utf-8") if args.file else (sys.stdin.read() if args.stdin else args.code)
+        if not snippet:
+            return None
+        params.update({"code": snippet})
+
+    res = call_daemon(cmd, params, timeout=120.0)
+    if res is None:
+        return None
+    env_dict, exit_code = res
+    if cmd == "observe" and getattr(args, "raw", False) and env_dict.get("ok"):
+        print(env_dict["data"]["rendered"])
+    else:
+        print(json.dumps(env_dict, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def _load_builtin_skill() -> str:
@@ -298,6 +431,40 @@ def main(argv: list[str] | None = None) -> int:
         server = MobileMcpServer(lock_dir=args.lock_dir, state_dir=args.state_dir)
         return server.serve_stdio()
 
+    if cmd == "daemon":
+        try:
+            if args.daemon_cmd == "serve":
+                d = MobileDaemon(
+                    port=args.port,
+                    idle_timeout_s=args.idle_timeout,
+                    data_dir=args.data_dir,
+                )
+                return d.serve_forever()
+            if args.daemon_cmd == "start":
+                info = spawn_detached_daemon(
+                    port=args.port,
+                    idle_timeout_s=args.idle_timeout,
+                    data_dir=args.data_dir,
+                )
+                _emit(Envelope.success("daemon.start", info))
+                return 0
+            if args.daemon_cmd == "stop":
+                res = call_daemon("shutdown", data_dir=args.data_dir, timeout=5.0)
+                if res is None:
+                    _emit(Envelope.success("daemon.stop", {"stopping": False, "running": False}))
+                    return 0
+                print(json.dumps(res[0], ensure_ascii=False, indent=2))
+                return res[1]
+            res = call_daemon("health", data_dir=args.data_dir, timeout=3.0)
+            if res is None:
+                _emit(Envelope.success("daemon.status", {"running": False}))
+                return 0
+            print(json.dumps(res[0], ensure_ascii=False, indent=2))
+            return res[1]
+        except Exception as exc:
+            _emit(Envelope.failure("daemon", exc))
+            return 1
+
     if cmd == "lease":
         try:
             if args.manual:
@@ -320,6 +487,10 @@ def main(argv: list[str] | None = None) -> int:
         except LeaseError as exc:
             _emit(Envelope.failure("lease", exc))
             return exc.exit_code
+
+    forwarded = _try_forward_to_daemon(cmd, args)
+    if forwarded is not None:
+        return forwarded
 
     state_path = args.state or default_state_path(args.platform, args.device)
     try:
