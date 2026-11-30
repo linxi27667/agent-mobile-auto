@@ -340,7 +340,13 @@ def _run_single_batch_step(
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
         if not explicit_snap:
             raise InvalidArgsError("batch tap_xy requires snapshot_id (or 'latest')")
-        return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
+        orig_verify = adapter.verify_before_tap
+        if step.get("verify") is False:
+            adapter.verify_before_tap = False
+        try:
+            return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
+        finally:
+            adapter.verify_before_tap = orig_verify
 
     if action == "long_press":
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))

@@ -261,3 +261,21 @@ def test_ios_port_ownership_back_unsupported_and_signing_warning(tmp_path: Path)
     assert warn["warning"] is True
     assert warn["expired"] is False
     assert warn["remaining_hours"] == 12.0
+
+
+def test_android_empty_tree_fast_pre_tap_still_catches_app_switch(tmp_path: Path) -> None:
+    drv = FakeAndroidDriver("SER-SHIELD")
+    drv.xml = "<hierarchy rotation='0'></hierarchy>"
+    adapter = AndroidAdapter("SER-SHIELD", backend_factory=lambda _s, _t: drv, lock_dir=tmp_path)
+
+    snap, _ = adapter.observe()
+    assert snap.elements == []
+    # Same foreground app -> fast path succeeds without re-dumping empty XML
+    ok_res = adapter.tap_xy(100, 200, snap.snapshot_id)
+    assert ok_res.ok is True
+
+    # Foreground app switches away -> still fails closed with StaleSnapshotError
+    drv.fg = "com.other.launcher"
+    with pytest.raises(StaleSnapshotError, match="Foreground app changed"):
+        adapter.tap_xy(100, 200, snap.snapshot_id)
+

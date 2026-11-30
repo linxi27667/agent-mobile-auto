@@ -294,7 +294,7 @@ class AndroidAdapter(_BaseAdapter):
         w = int(info.get("displayWidth") or 1080)
         h = int(info.get("displayHeight") or 2400)
         orientation = "landscape" if w > h else "portrait"
-        fg = self.get_foreground_app() or str(info.get("currentPackageName") or "")
+        fg = str(info.get("currentPackageName") or "") or self.get_foreground_app()
         xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         return self.tracker.capture(
@@ -319,6 +319,19 @@ class AndroidAdapter(_BaseAdapter):
     ) -> None:
         drv = self._require_driver()
         fg = self.get_foreground_app()
+        if (
+            expected_snap.foreground_app
+            and fg
+            and expected_snap.foreground_app != fg
+        ):
+            self.tracker.bump_generation("live_ui_changed")
+            raise StaleSnapshotError(
+                f"Foreground app changed from {expected_snap.foreground_app!r} to {fg!r}; re-observe before tapping"
+            )
+        # Fast path for accessibility-shielded apps (e.g. WeChat/games) when tapping by coordinate:
+        # foreground app already verified above; skip redundant empty hierarchy dump.
+        if ref is None and point is not None and not expected_snap.elements:
+            return
         xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
         live_snap = parse_ui_xml(
             xml,
@@ -442,9 +455,19 @@ class AndroidAdapter(_BaseAdapter):
         )
 
     def type_text(self, text: str, clear: bool = False) -> ActionResult:
+        drv = self._require_driver()
+        # If the latest snapshot had 0 elements (accessibility-shielded app), go straight to clipboard tier
+        empty_tree = bool(self.tracker.latest is not None and not self.tracker.latest.elements)
+
+        def _do_type() -> None:
+            try:
+                drv.type_text(text, clear=clear, prefer_clipboard=empty_tree)
+            except TypeError:
+                drv.type_text(text, clear=clear)
+
         return self._run_mutating(
             "type_text",
-            lambda: self._require_driver().type_text(text, clear=clear),
+            _do_type,
             {"len": len(text), "clear": clear},
         )
 

@@ -44,6 +44,9 @@ class AndroidU2Backend:
         self.device.settings["wait_timeout"] = self.command_timeout
         self.last_configurator_status: str | None = None
         self._configured_wait_idle_ms: int | None = None
+        self._cached_ime_installed: bool | None = None
+        self._prefer_adb_input: bool = False
+        self._prefer_adb_screenshot: bool = False
 
     def shell(self, cmdargs: str | list[str], timeout: float | None = None) -> str:
         eff_timeout = self.command_timeout if timeout is None else float(timeout)
@@ -78,16 +81,29 @@ class AndroidU2Backend:
         return str(self.device.dump_hierarchy(compressed=compressed))
 
     def screenshot_bytes(self) -> bytes:
-        try:
-            img = self.device.screenshot(format="pillow")
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            data = buf.getvalue()
-            if data.startswith(PNG_SIG):
-                return data
-        except Exception:
-            pass
-        # Fallback to direct ADB exec-out screencap when u2 HTTP stream drops (common on WLAN/OEM ROMs)
+        if not self._prefer_adb_screenshot:
+            try:
+                img = self.device.screenshot(format="pillow")
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                data = buf.getvalue()
+                if data.startswith(PNG_SIG):
+                    return data
+            except Exception:
+                # Remember that u2 HTTP screenshot failed in this session to avoid repeated stalls
+                self._prefer_adb_screenshot = True
+
+        # Fast path: stream raw PNG over persistent adbutils socket (no subprocess spawn)
+        adb_dev = getattr(self.device, "adb_device", None)
+        if adb_dev is not None:
+            try:
+                raw = adb_dev.shell(["screencap", "-p"], encoding=None, timeout=self.command_timeout)
+                if isinstance(raw, (bytes, bytearray)) and bytes(raw).startswith(PNG_SIG):
+                    return bytes(raw)
+            except Exception:
+                pass
+
+        # Last-resort fallback: direct adb exec-out subprocess
         adb = resolve_adb_exe()
         data = subprocess.check_output(
             [adb, "-s", self.serial, "exec-out", "screencap", "-p"],
@@ -98,13 +114,20 @@ class AndroidU2Backend:
         return data
 
     def _adb_shell(self, args: list[str], timeout: float | None = None) -> str:
+        """Execute shell command over persistent adbutils socket first, falling back to adb subprocess."""
+        eff_timeout = self.command_timeout if timeout is None else float(timeout)
+        try:
+            resp = self.device.shell(args, timeout=eff_timeout)
+            return (resp.output or "").strip()
+        except Exception:
+            pass
         adb = resolve_adb_exe()
         res = subprocess.run(
             [adb, "-s", self.serial, "shell", *args],
             capture_output=True,
             text=True,
             errors="ignore",
-            timeout=timeout or self.command_timeout,
+            timeout=eff_timeout,
             check=False,
         )
         if res.returncode != 0:
@@ -113,26 +136,38 @@ class AndroidU2Backend:
 
     def tap_xy(self, x: int, y: int) -> None:
         ix, iy = int(x), int(y)
+        if self._prefer_adb_input:
+            self._adb_shell(["input", "tap", str(ix), str(iy)])
+            return
         try:
             self.device.click(ix, iy)
         except Exception:
-            # Fallback to ADB input when app/ROM blocks UiAutomation injection (e.g. WeChat on OriginOS)
+            # App/ROM blocked UiAutomation injection (e.g. WeChat on OriginOS) -> latch fast ADB socket path
+            self._prefer_adb_input = True
             self._adb_shell(["input", "tap", str(ix), str(iy)])
 
     def long_click(self, x: int, y: int, duration: float = 0.8) -> None:
         ix, iy = int(x), int(y)
+        ms = max(200, int(float(duration) * 1000))
+        if self._prefer_adb_input:
+            self._adb_shell(["input", "swipe", str(ix), str(iy), str(ix), str(iy), str(ms)])
+            return
         try:
             self.device.long_click(ix, iy, duration=float(duration))
         except Exception:
-            ms = max(200, int(float(duration) * 1000))
+            self._prefer_adb_input = True
             self._adb_shell(["input", "swipe", str(ix), str(iy), str(ix), str(iy), str(ms)])
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.3) -> None:
         ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+        ms = max(50, int(float(duration) * 1000))
+        if self._prefer_adb_input:
+            self._adb_shell(["input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(ms)])
+            return
         try:
             self.device.swipe(ix1, iy1, ix2, iy2, duration=float(duration))
         except Exception:
-            ms = max(50, int(float(duration) * 1000))
+            self._prefer_adb_input = True
             self._adb_shell(["input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(ms)])
 
     def _restore_ime(self, orig_ime: str) -> None:
@@ -154,6 +189,7 @@ class AndroidU2Backend:
         clear: bool = False,
         *,
         allow_ime_install: bool = False,
+        prefer_clipboard: bool = False,
     ) -> None:
         """Type Unicode/CJK text safely via 3-tier fallback while preserving user's IME.
 
@@ -162,14 +198,30 @@ class AndroidU2Backend:
         Tier 3: Device clipboard + KEYCODE_PASTE (279) — works even in apps that hide
                 their accessibility tree (e.g. WeChat, Flutter, Canvas/Games).
         """
-        orig_ime = self.get_default_ime()
-        primary_exc: BaseException | None = None
-        try:
-            if self.device.is_input_ime_installed():
+        if self._cached_ime_installed is None:
+            try:
+                self._cached_ime_installed = bool(self.device.is_input_ime_installed())
+            except Exception:
+                self._cached_ime_installed = False
+
+        if self._cached_ime_installed:
+            orig_ime = self.get_default_ime()
+            primary_exc: BaseException | None = None
+            try:
                 self.device.send_keys(text, clear=clear)
                 return
+            except BaseException as exc:
+                primary_exc = exc
+                raise
+            finally:
+                try:
+                    self._restore_ime(orig_ime)
+                except Exception:
+                    if primary_exc is None:
+                        raise
 
-            # Tier 2: native UiAutomation focused set_text
+        # Tier 2: native UiAutomation focused set_text (skipped when clipboard fast path is preferred)
+        if not prefer_clipboard and not self._prefer_adb_input:
             try:
                 focused = self.device(focused=True)
                 if focused.exists:
@@ -183,50 +235,57 @@ class AndroidU2Backend:
             except Exception:
                 pass
 
-            # Tier 3: clipboard + KEYCODE_PASTE (279)
-            try:
-                self.device.set_clipboard(text, "agent-mobile-auto")
-                if clear:
-                    self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
-                    self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
-                self._adb_shell(["input", "keyevent", "279"])
-                return
-            except Exception as clip_exc:
-                if not allow_ime_install:
-                    raise RuntimeError(
-                        f"Unicode input failed (no focused node and clipboard paste failed: {clip_exc})"
-                    ) from clip_exc
+        # Tier 3: clipboard + KEYCODE_PASTE (279) — does not switch system IME
+        try:
+            self.device.set_clipboard(text, "agent-mobile-auto")
+            if clear:
+                self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
+                self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
+            self._adb_shell(["input", "keyevent", "279"])
+            return
+        except Exception as clip_exc:
+            if not allow_ime_install:
+                raise RuntimeError(
+                    f"Unicode input failed (no focused node and clipboard paste failed: {clip_exc})"
+                ) from clip_exc
 
+        orig_ime = self.get_default_ime()
+        primary_exc_2: BaseException | None = None
+        try:
             self.device.send_keys(text, clear=clear)
         except BaseException as exc:
-            primary_exc = exc
+            primary_exc_2 = exc
             raise
         finally:
             try:
                 self._restore_ime(orig_ime)
             except Exception:
-                if primary_exc is None:
+                if primary_exc_2 is None:
                     raise
 
     def press_key(self, key: str) -> None:
         norm = key.strip().lower()
         mapped = _KEY_MAP.get(norm, norm)
+        adb_key = {
+            "enter": "KEYCODE_ENTER",
+            "back": "KEYCODE_BACK",
+            "home": "KEYCODE_HOME",
+            "delete": "KEYCODE_DEL",
+            "tab": "KEYCODE_TAB",
+            "recent": "KEYCODE_APP_SWITCH",
+            "menu": "KEYCODE_MENU",
+            "volume_up": "KEYCODE_VOLUME_UP",
+            "volume_down": "KEYCODE_VOLUME_DOWN",
+            "power": "KEYCODE_POWER",
+            "search": "KEYCODE_SEARCH",
+        }.get(mapped, mapped.upper())
+        if self._prefer_adb_input:
+            self._adb_shell(["input", "keyevent", adb_key])
+            return
         try:
             self.device.press(mapped)
         except Exception:
-            adb_key = {
-                "enter": "KEYCODE_ENTER",
-                "back": "KEYCODE_BACK",
-                "home": "KEYCODE_HOME",
-                "delete": "KEYCODE_DEL",
-                "tab": "KEYCODE_TAB",
-                "recent": "KEYCODE_APP_SWITCH",
-                "menu": "KEYCODE_MENU",
-                "volume_up": "KEYCODE_VOLUME_UP",
-                "volume_down": "KEYCODE_VOLUME_DOWN",
-                "power": "KEYCODE_POWER",
-                "search": "KEYCODE_SEARCH",
-            }.get(mapped, mapped.upper())
+            self._prefer_adb_input = True
             self._adb_shell(["input", "keyevent", adb_key])
 
     def foreground_app(self) -> dict[str, Any]:
@@ -276,6 +335,9 @@ class AndroidU2Backend:
         self.device = u2.connect(self.serial)
         self.device.settings["wait_timeout"] = self.command_timeout
         self._configured_wait_idle_ms = None
+        self._cached_ime_installed = None
+        self._prefer_adb_input = False
+        self._prefer_adb_screenshot = False
 
     def health_check(self) -> dict[str, Any]:
         info = self.info()
