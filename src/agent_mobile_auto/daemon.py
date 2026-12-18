@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto import __version__
+from agent_mobile_auto.assertions import diff_snapshots, evaluate_ui_assertions, load_snapshot
 from agent_mobile_auto.engine import (
     batch_requires_write,
     execute_batch,
@@ -41,6 +42,7 @@ from agent_mobile_auto.lease import (
     set_manual_mode,
 )
 from agent_mobile_auto.locators import is_semantic_locator
+from agent_mobile_auto.logcat_audit import audit_logcat
 from agent_mobile_auto.paths import default_data_dir, default_state_path
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.runner import run_code
@@ -422,6 +424,52 @@ class MobileDaemon:
             if command == "apps":
                 apps = adapter.list_apps()
                 return Envelope.success("apps", {"count": len(apps), "apps": apps, "via_daemon": True}), 0
+
+            if command == "assert-ui":
+                assertions = params.get("assertions")
+                if not isinstance(assertions, list) or not assertions:
+                    raise InvalidArgsError("assert-ui requires a non-empty 'assertions' list")
+                if bool(params.get("refresh", True)) or adapter.tracker.latest is None:
+                    snap, _ = adapter.observe(mode="compact")
+                    save_tracker(state_path, adapter.tracker)
+                else:
+                    snap = adapter.tracker.latest
+                res_dict = evaluate_ui_assertions(snap, assertions)
+                res_dict["via_daemon"] = True
+                return Envelope.success("assert-ui", res_dict), (0 if res_dict["passed"] else 1)
+
+            if command == "diff-snapshot":
+                raw_before = params.get("before")
+                raw_after = params.get("after")
+                if raw_before is None:
+                    prev = adapter.tracker.previous
+                    curr = adapter.tracker.latest
+                    if curr is None:
+                        raise InvalidArgsError("diff-snapshot requires 'before' or an active snapshot")
+                    if prev is None:
+                        prev = curr
+                        curr, _ = adapter.observe(mode="compact")
+                        save_tracker(state_path, adapter.tracker)
+                    before_snap, after_snap = prev, curr
+                else:
+                    before_snap = load_snapshot(raw_before)
+                    if raw_after is not None:
+                        after_snap = load_snapshot(raw_after)
+                    else:
+                        after_snap, _ = adapter.observe(mode="compact")
+                        save_tracker(state_path, adapter.tracker)
+                diff_res = diff_snapshots(before_snap, after_snap)
+                diff_res["via_daemon"] = True
+                return Envelope.success("diff-snapshot", diff_res), 0
+
+            if command == "logcat-audit":
+                log_raw = adapter.dump_logcat(
+                    lines=int(params.get("lines", 1000)),
+                    clear=bool(params.get("clear", False)),
+                )
+                audit_res = audit_logcat(log_raw, package=params.get("package"))
+                audit_res["via_daemon"] = True
+                return Envelope.success("logcat-audit", audit_res), (0 if audit_res["passed"] else 1)
 
             # Mutating commands acquire exclusive DeviceLease
             needs_lease = True

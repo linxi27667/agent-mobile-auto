@@ -13,9 +13,11 @@ import time
 from typing import Any
 
 from agent_mobile_auto.adapters import AndroidAdapter, IosAdapter
-from agent_mobile_auto.errors import InvalidArgsError
+from agent_mobile_auto.assertions import diff_snapshots, evaluate_ui_assertions
+from agent_mobile_auto.errors import AssertionFailedError, InvalidArgsError
 from agent_mobile_auto.learnings import AppLearning
 from agent_mobile_auto.locators import is_semantic_locator
+from agent_mobile_auto.logcat_audit import audit_logcat
 from agent_mobile_auto.protocol import ObserveMode, SwipeDirection, parse_scoped_ref
 from agent_mobile_auto.snapshot import UIElement, UISnapshot
 from agent_mobile_auto.som import compare_frames
@@ -305,6 +307,79 @@ class MobileSession:
     def learning(self, app_id: str | None = None) -> AppLearning | None:
         return self._adapter.get_learning(app_id)
 
+    def assert_ui(
+        self,
+        assertions: list[dict[str, Any]],
+        *,
+        refresh: bool = True,
+        raise_on_fail: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate deterministic UI assertions against the latest or freshly observed snapshot."""
+        t0 = time.perf_counter()
+        if refresh or self._adapter.tracker.latest is None:
+            snap, _ = self._adapter.observe(mode="compact")
+        else:
+            snap = self._adapter.tracker.latest
+        res = evaluate_ui_assertions(snap, assertions)
+        self._record(
+            "assert_ui",
+            t0,
+            bool(res["passed"]),
+            {
+                "snapshot_id": snap.snapshot_id,
+                "passed": res["passed"],
+                "passed_count": res["passed_count"],
+                "failed_count": res["failed_count"],
+            },
+        )
+        if raise_on_fail and not res["passed"]:
+            raise AssertionFailedError(
+                f"UI assertions failed ({res['failed_count']}/{res['total']} failed)",
+                details=res,
+            )
+        return res
+
+    def diff_snapshots(
+        self,
+        before: Any = None,
+        after: Any = None,
+    ) -> dict[str, Any]:
+        """Diff two snapshots (defaults to previous vs latest, or latest vs fresh observe)."""
+        t0 = time.perf_counter()
+        if before is None and after is None:
+            prev = self._adapter.tracker.previous
+            curr = self._adapter.tracker.latest
+            if curr is None:
+                raise InvalidArgsError("No snapshots available to diff; call observe() first")
+            if prev is None:
+                prev = curr
+                curr, _ = self._adapter.observe(mode="compact")
+            diff = diff_snapshots(prev, curr)
+        elif after is None:
+            curr = self._adapter.tracker.latest
+            if curr is None:
+                curr, _ = self._adapter.observe(mode="compact")
+            diff = diff_snapshots(before, curr)
+        else:
+            diff = diff_snapshots(before, after)
+        self._record("diff_snapshots", t0, True, {"changed": diff["changed"], "counts": diff["counts"]})
+        return diff
+
+    def audit_logcat(
+        self,
+        *,
+        package: str | None = None,
+        lines: int = 1000,
+        clear: bool = False,
+        log_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit provided logcat text or live device logcat for crashes, ANRs, OOMs, and StrictMode."""
+        t0 = time.perf_counter()
+        raw = log_text if log_text is not None else self._adapter.dump_logcat(lines=lines, clear=clear)
+        res = audit_logcat(raw, package=package)
+        self._record("audit_logcat", t0, bool(res["passed"]), {"incident_count": res["incident_count"]})
+        return res
+
     def sleep(self, seconds: float) -> None:
         sec = max(0.0, float(seconds))
         time.sleep(sec)
@@ -328,6 +403,9 @@ def run_code(
     session = MobileSession(adapter)
     scope: dict[str, Any] = {
         "mobile": session,
+        "diff_snapshots": diff_snapshots,
+        "evaluate_ui_assertions": evaluate_ui_assertions,
+        "audit_logcat": audit_logcat,
         "json": json,
         "re": re,
         "time": time,

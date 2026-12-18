@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto.adapters import AndroidAdapter, AndroidDriverMode, IosAdapter
+from agent_mobile_auto.assertions import evaluate_ui_assertions
 from agent_mobile_auto.backends.ios_device import IosDeviceBackend, IosDeviceError
 from agent_mobile_auto.errors import InvalidArgsError, StaleSnapshotError
 from agent_mobile_auto.locators import is_semantic_locator
@@ -26,6 +27,7 @@ MUTATING_BATCH_ACTIONS = frozenset(
         "swipe",
         "type",
         "type_text",
+        "input",
         "press_key",
         "launch",
         "launch_app",
@@ -401,8 +403,22 @@ def _run_single_batch_step(
             duration_ms=int(step.get("duration_ms", 300)),
         ).to_dict()
 
-    if action in {"type", "type_text"}:
+    if action in {"type", "type_text", "input"}:
         return adapter.type_text(str(step["text"]), clear=bool(step.get("clear", False))).to_dict()
+
+    if action in {"assert", "assert_ui"}:
+        raw_assertions = step.get("assertions")
+        if raw_assertions is None and isinstance(step.get("assertion"), dict):
+            raw_assertions = [step["assertion"]]
+        if not isinstance(raw_assertions, list):
+            raise InvalidArgsError("batch assert step requires an 'assertions' list")
+        refresh = bool(step.get("refresh", True))
+        if refresh or adapter.tracker.latest is None:
+            snap, _ = adapter.observe(mode="compact")
+        else:
+            snap = adapter.tracker.latest
+        eval_res = evaluate_ui_assertions(snap, raw_assertions)
+        return {**eval_res, "ok": bool(eval_res["passed"])}
 
     if action == "press_key":
         return adapter.press_key(str(step["key"])).to_dict()

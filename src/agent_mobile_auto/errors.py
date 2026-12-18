@@ -20,6 +20,7 @@ class ErrorCode(StrEnum):
     MANUAL_TAKEOVER = "MANUAL_TAKEOVER"
     PORT_OWNERSHIP_CONFLICT = "PORT_OWNERSHIP_CONFLICT"
     NEEDS_REVIEW = "NEEDS_REVIEW"
+    ASSERTION_FAILED = "ASSERTION_FAILED"
     TIMEOUT = "TIMEOUT"
     BACKEND_ERROR = "BACKEND_ERROR"
 
@@ -108,3 +109,10 @@ class WaitTimeoutError(MobileAutoError):
 
     code = ErrorCode.TIMEOUT
     retryable = True
+
+
+class AssertionFailedError(MobileAutoError):
+    """Raised when a deterministic UI assertion checkpoint fails."""
+
+    code = ErrorCode.ASSERTION_FAILED
+    retryable = False

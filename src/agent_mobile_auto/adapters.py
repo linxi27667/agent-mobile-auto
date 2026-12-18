@@ -24,6 +24,7 @@ from agent_mobile_auto.errors import (
 from agent_mobile_auto.learnings import AppLearning, load_app_learning
 from agent_mobile_auto.lease import read_device_epoch
 from agent_mobile_auto.locators import resolve_locator, resolve_unique_locator
+from agent_mobile_auto.logcat_audit import fetch_android_logcat
 from agent_mobile_auto.protocol import ActionResult, ObserveMode, SwipeDirection
 from agent_mobile_auto.snapshot import (
     SnapshotTracker,
@@ -613,6 +614,17 @@ class AndroidAdapter(_BaseAdapter):
     def list_apps(self) -> list[dict[str, Any]]:
         return list(self._require_driver().list_apps())
 
+    def dump_logcat(self, *, lines: int = 1000, clear: bool = False) -> str:
+        drv = self._require_driver()
+        shell_fn = getattr(drv, "shell", None)
+        if callable(shell_fn):
+            n_lines = max(1, int(lines))
+            out = str(shell_fn(["logcat", "-d", "-v", "threadtime", "-t", str(n_lines)]))
+            if clear:
+                shell_fn(["logcat", "-c"])
+            return out
+        return fetch_android_logcat(self.device_id, lines=lines, clear=clear)
+
     def home(self) -> ActionResult:
         return self._run_mutating(
             "home",
@@ -1036,6 +1048,10 @@ class IosAdapter(_BaseAdapter):
         raise UnsupportedActionError(
             "iOS has no global Back action; tap an in-app navigation button or swipe from the left edge"
         )
+
+    def dump_logcat(self, *, lines: int = 1000, clear: bool = False) -> str:
+        _ = (lines, clear)
+        raise UnsupportedActionError("Android logcat is not supported on iOS devices")
 
     def close(self) -> None:
         self._wda.close()

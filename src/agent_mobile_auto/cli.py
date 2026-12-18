@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto import __version__
+from agent_mobile_auto.assertions import diff_snapshots, evaluate_ui_assertions, load_snapshot
 from agent_mobile_auto.daemon import (
     DEFAULT_IDLE_TIMEOUT_S,
     MobileDaemon,
@@ -27,7 +28,12 @@ from agent_mobile_auto.engine import (
     make_adapter,
     save_tracker,
 )
-from agent_mobile_auto.errors import InvalidArgsError, LeaseError, MobileAutoError
+from agent_mobile_auto.errors import (
+    InvalidArgsError,
+    LeaseError,
+    MobileAutoError,
+    UnsupportedActionError,
+)
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -42,9 +48,11 @@ from agent_mobile_auto.lease import (
     set_manual_mode,
 )
 from agent_mobile_auto.locators import is_semantic_locator
+from agent_mobile_auto.logcat_audit import audit_logcat, audit_logcat_file
 from agent_mobile_auto.mcp_server import MobileMcpServer
 from agent_mobile_auto.paths import default_state_path
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
+from agent_mobile_auto.recorder import export_workflow
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 
@@ -63,9 +71,9 @@ def _emit(env: Envelope) -> None:
     print(json.dumps(env.to_dict(), ensure_ascii=False, indent=2))
 
 
-def _add_device_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--platform", required=True, choices=["android", "ios"])
-    p.add_argument("--device", required=True, help="Explicit Android ADB serial or iOS UDID")
+def _add_device_args(p: argparse.ArgumentParser, *, required: bool = True) -> None:
+    p.add_argument("--platform", required=required, choices=["android", "ios"])
+    p.add_argument("--device", required=required, help="Explicit Android ADB serial or iOS UDID")
     p.add_argument("--driver", choices=["u2", "adb"], default="u2", help="Android driver (default: u2)")
     p.add_argument("--wda-port", type=int, default=8100, help="Loopback WDA port for iOS (default: 8100)")
     p.add_argument("--wda-bundle-id", default=None, help="Optional iOS WDA runner bundle ID")
@@ -243,12 +251,96 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("skill", help="Print the built-in AI Agent SKILL.md playbook")
 
+    p_diff = sub.add_parser("diff-snapshot", help="Compute deterministic diff between two UI snapshots")
+    _add_device_args(p_diff, required=False)
+    p_diff.add_argument("--before", type=Path, default=None, help="Before snapshot JSON/XML file")
+    p_diff.add_argument("--after", type=Path, default=None, help="After snapshot JSON/XML file (or omit for live observe)")
+
+    p_assert = sub.add_parser("assert-ui", help="Evaluate deterministic UI assertions on a snapshot or live device")
+    _add_device_args(p_assert, required=False)
+    p_assert.add_argument("--snapshot", type=Path, default=None, help="Optional offline snapshot JSON/XML file")
+    p_assert.add_argument("--assertions", default=None, help="Assertions JSON string or path to assertions JSON file")
+    p_assert.add_argument("--file", type=Path, default=None, help="Read assertions JSON from file")
+    p_assert.add_argument("--stdin", action="store_true", help="Read assertions JSON from stdin")
+    p_assert.add_argument("--text-exists", action="append", default=[], help="Quick assertion: text exists")
+    p_assert.add_argument("--text-absent", action="append", default=[], help="Quick assertion: text absent")
+    p_assert.add_argument("--id-exists", action="append", default=[], help="Quick assertion: resource_id exists")
+    p_assert.add_argument("--package", default=None, help="Quick assertion: foreground package equals")
+    p_assert.add_argument("--no-refresh", action="store_true", help="Use cached tracker snapshot instead of live observe")
+
+    p_logcat = sub.add_parser("logcat-audit", help="Audit Android logcat text or live device logs for crashes/ANRs/OOMs")
+    _add_device_args(p_logcat, required=False)
+    p_logcat.add_argument("--file", type=Path, default=None, help="Path to offline Android logcat dump")
+    p_logcat.add_argument("--stdin", action="store_true", help="Read Android logcat dump from stdin")
+    p_logcat.add_argument("--package", default=None, help="Optional Android package filter")
+    p_logcat.add_argument("--lines", type=int, default=1000, help="Tail line count for live adb logcat (default: 1000)")
+    p_logcat.add_argument("--clear", action="store_true", help="Clear logcat buffer after live capture")
+    p_logcat.add_argument("--allow-strict-mode", action="store_true", help="Do not fail exit status on StrictMode violations")
+
+    p_export = sub.add_parser("export-workflow", help="Compile recorded action trace to JSON pipeline or Python replay script")
+    p_export.add_argument("--file", type=Path, default=None, help="Input recorded trace JSON file")
+    p_export.add_argument("--stdin", action="store_true", help="Read recorded trace JSON from stdin")
+    p_export.add_argument("--format", choices=["json", "python"], default="json", help="Compiled output format (default: json)")
+    p_export.add_argument("--name", default="recorded_workflow", help="Workflow name embedded in output")
+    p_export.add_argument("--out", type=Path, default=None, help="Optional output file path")
+    p_export.add_argument("--skip-failed", action="store_true", help="Skip trace steps marked ok=false")
+    p_export.add_argument("--continue-on-error", action="store_true", help="Set stop_on_error=false on JSON pipeline")
+    p_export.add_argument("--raw", action="store_true", help="Print compiled workflow directly without JSON envelope")
+
     return parser
+
+
+def _parse_cli_assertions(args: argparse.Namespace) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    raw_payload: str | None = None
+    if getattr(args, "file", None) is not None:
+        if not args.file.is_file():
+            raise InvalidArgsError(f"Assertions file not found: {args.file}")
+        raw_payload = args.file.read_text(encoding="utf-8")
+    elif getattr(args, "stdin", False):
+        raw_payload = sys.stdin.read()
+    elif getattr(args, "assertions", None) is not None:
+        spec_str = str(args.assertions).strip()
+        if spec_str and not spec_str.startswith(("[", "{")) and Path(spec_str).is_file():
+            raw_payload = Path(spec_str).read_text(encoding="utf-8")
+        else:
+            raw_payload = spec_str
+
+    if raw_payload is not None:
+        if not raw_payload.strip():
+            raise InvalidArgsError("Assertions payload must not be empty")
+        try:
+            parsed = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            raise InvalidArgsError(f"Assertions JSON is invalid: {exc}") from exc
+        if isinstance(parsed, dict) and isinstance(parsed.get("assertions"), list):
+            items.extend(parsed["assertions"])
+        elif isinstance(parsed, list):
+            items.extend(parsed)
+        else:
+            raise InvalidArgsError("Assertions input must be a JSON array or {'assertions': [...]}")
+
+    for txt in getattr(args, "text_exists", []) or []:
+        items.append({"type": "text_exists", "text": txt})
+    for txt in getattr(args, "text_absent", []) or []:
+        items.append({"type": "text_absent", "text": txt})
+    for rid in getattr(args, "id_exists", []) or []:
+        items.append({"type": "id_exists", "resource_id": rid})
+    if getattr(args, "package", None):
+        items.append({"type": "package_equals", "package": str(args.package)})
+
+    if not items:
+        raise InvalidArgsError(
+            "assert-ui requires assertions via --assertions, --file, --stdin, or quick flags"
+        )
+    return items
 
 
 def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
     """Transparently reuse a running loopback daemon when using default state/lock paths."""
     if getattr(args, "no_daemon", False):
+        return None
+    if not getattr(args, "platform", None) or not getattr(args, "device", None):
         return None
     if getattr(args, "lock_dir", None) is not None or getattr(args, "state", None) is not None:
         return None
@@ -345,6 +437,23 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
         if not snippet:
             return None
         params.update({"code": snippet})
+    elif cmd == "assert-ui":
+        if getattr(args, "snapshot", None) is not None:
+            return None
+        params.update({"assertions": _parse_cli_assertions(args), "refresh": not args.no_refresh})
+    elif cmd == "diff-snapshot":
+        if getattr(args, "after", None) is not None:
+            return None
+        params.update(
+            {
+                "before": str(args.before.resolve()) if args.before is not None else None,
+                "after": None,
+            }
+        )
+    elif cmd == "logcat-audit":
+        if getattr(args, "file", None) is not None or getattr(args, "stdin", False) or getattr(args, "allow_strict_mode", False):
+            return None
+        params.update({"package": args.package, "lines": args.lines, "clear": args.clear})
 
     res = call_daemon(cmd, params, timeout=120.0)
     if res is None:
@@ -401,6 +510,75 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "skill":
         print(_load_builtin_skill())
         return 0
+
+    if cmd == "export-workflow":
+        try:
+            if args.file is not None:
+                if not args.file.is_file():
+                    raise InvalidArgsError(f"Trace file not found: {args.file}")
+                raw_trace = args.file.read_text(encoding="utf-8")
+            elif args.stdin:
+                raw_trace = sys.stdin.read()
+            else:
+                raise InvalidArgsError("export-workflow requires --file or --stdin")
+            res = export_workflow(
+                raw_trace,
+                output_format=args.format,
+                name=args.name,
+                stop_on_error=not args.continue_on_error,
+                skip_failed=args.skip_failed,
+                out_path=args.out,
+            )
+            if args.raw:
+                sys.stdout.write(res["content"])
+                if not res["content"].endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            else:
+                _emit(Envelope.success("export-workflow", res))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("export-workflow", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "diff-snapshot" and args.before is not None and args.after is not None:
+        try:
+            res = diff_snapshots(load_snapshot(args.before), load_snapshot(args.after))
+            _emit(Envelope.success("diff-snapshot", res))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("diff-snapshot", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "assert-ui" and args.snapshot is not None:
+        try:
+            assertions = _parse_cli_assertions(args)
+            res = evaluate_ui_assertions(load_snapshot(args.snapshot), assertions)
+            _emit(Envelope.success("assert-ui", res))
+            return 0 if res["passed"] else 1
+        except Exception as exc:
+            _emit(Envelope.failure("assert-ui", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "logcat-audit" and (args.file is not None or args.stdin):
+        try:
+            if args.file is not None:
+                res = audit_logcat_file(
+                    args.file,
+                    package=args.package,
+                    fail_on_strict_mode=not args.allow_strict_mode,
+                )
+            else:
+                res = audit_logcat(
+                    sys.stdin.read(),
+                    package=args.package,
+                    fail_on_strict_mode=not args.allow_strict_mode,
+                )
+            _emit(Envelope.success("logcat-audit", res))
+            return 0 if res["passed"] else 1
+        except Exception as exc:
+            _emit(Envelope.failure("logcat-audit", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
     if cmd == "learnings":
         try:
@@ -487,6 +665,17 @@ def main(argv: list[str] | None = None) -> int:
         except LeaseError as exc:
             _emit(Envelope.failure("lease", exc))
             return exc.exit_code
+
+    if not getattr(args, "platform", None) or not getattr(args, "device", None):
+        if cmd == "diff-snapshot":
+            _emit(Envelope.failure(cmd, InvalidArgsError("diff-snapshot requires --before and --after, or --platform and --device")))
+        elif cmd == "assert-ui":
+            _emit(Envelope.failure(cmd, InvalidArgsError("assert-ui requires --snapshot or (--platform and --device)")))
+        elif cmd == "logcat-audit":
+            _emit(Envelope.failure(cmd, InvalidArgsError("logcat-audit requires --file, --stdin, or (--platform android --device <serial>)")))
+        else:
+            _emit(Envelope.failure(cmd, InvalidArgsError(f"{cmd} requires --platform and --device")))
+        return 1
 
     forwarded = _try_forward_to_daemon(cmd, args)
     if forwarded is not None:
@@ -678,6 +867,69 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except Exception as exc:
             _emit(Envelope.failure("apps", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+        finally:
+            adapter.close()
+
+    if cmd == "diff-snapshot":
+        try:
+            adapter.connect()
+            if args.before is None:
+                prev = adapter.tracker.previous
+                curr = adapter.tracker.latest
+                if curr is None:
+                    raise InvalidArgsError("diff-snapshot requires --before or an active snapshot in --state")
+                if prev is None:
+                    prev = curr
+                    curr, _ = adapter.observe(mode="compact")
+                    save_tracker(state_path, adapter.tracker)
+                res = diff_snapshots(prev, curr)
+            else:
+                before_snap = load_snapshot(args.before)
+                after_snap, _ = adapter.observe(mode="compact")
+                save_tracker(state_path, adapter.tracker)
+                res = diff_snapshots(before_snap, after_snap)
+            _emit(Envelope.success("diff-snapshot", res))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("diff-snapshot", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+        finally:
+            adapter.close()
+
+    if cmd == "assert-ui":
+        try:
+            assertions = _parse_cli_assertions(args)
+            adapter.connect()
+            if not args.no_refresh or adapter.tracker.latest is None:
+                snap, _ = adapter.observe(mode="compact")
+                save_tracker(state_path, adapter.tracker)
+            else:
+                snap = adapter.tracker.latest
+            res = evaluate_ui_assertions(snap, assertions)
+            _emit(Envelope.success("assert-ui", res))
+            return 0 if res["passed"] else 1
+        except Exception as exc:
+            _emit(Envelope.failure("assert-ui", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+        finally:
+            adapter.close()
+
+    if cmd == "logcat-audit":
+        try:
+            if args.platform != "android":
+                raise UnsupportedActionError("logcat-audit is only supported on Android devices")
+            adapter.connect()
+            log_raw = adapter.dump_logcat(lines=args.lines, clear=args.clear)
+            res = audit_logcat(
+                log_raw,
+                package=args.package,
+                fail_on_strict_mode=not args.allow_strict_mode,
+            )
+            _emit(Envelope.success("logcat-audit", res))
+            return 0 if res["passed"] else 1
+        except Exception as exc:
+            _emit(Envelope.failure("logcat-audit", exc))
             return exc.exit_code if isinstance(exc, MobileAutoError) else 1
         finally:
             adapter.close()

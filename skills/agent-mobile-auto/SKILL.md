@@ -20,7 +20,12 @@ Drive real Android (`uiautomator2` persistent RPC / `adb` fallback) and non-jail
    - Use normalized coordinates (`--rx 0.83 --ry 0.078`) + `--verify-frame-change` for accessibility-shielded apps (WeChat/Flutter/games); inspect `agent-mobile learnings show <pkg>` first.
    - Use `agent-mobile open-url --url <uri>` for Deep-Link / Android intent shortcuts.
    - Combine multi-step sequences into `agent-mobile batch --stdin` or conditional workflows into `agent-mobile exec --code "..."` to keep a single session and lease.
-5. **Respect safety & recovery states**:
+5. **Verify, audit, and export deterministic workflows**:
+   - Diff UI states cleanly with `agent-mobile diff-snapshot --before ... --after ...` (or MCP `mobile_diff_snapshots`).
+   - Enforce deterministic postconditions via `agent-mobile assert-ui` (supports `text_exists`, `text_absent`, `id_exists`, `role_count_gte`, `bounds_within`, `package_equals`) or `mobile.assert_ui(...)` inside `exec`.
+   - Audit Android logs via `agent-mobile logcat-audit --package <pkg>` for `FATAL EXCEPTION`, `ANR`, native `SIGSEGV`/`SIGABRT`, `OutOfMemoryError`, and `StrictMode` violations.
+   - Compile recorded action traces into reusable JSON pipelines or deterministic Python replay scripts via `agent-mobile export-workflow --format <json|python>`.
+6. **Respect safety & recovery states**:
    - If a human is using the phone, set `agent-mobile lease --manual` (automated writes fail closed with exit code `2` / `MANUAL_TAKEOVER`); clear with `--release` afterward.
    - If a mutating call returns `state: "NEEDS_REVIEW"`, **never retry blindly** — call `observe` first to verify whether the action landed.
    - Recover a single wedged device via `agent-mobile lease --recover` (scoped `adb -s <serial> reconnect` or per-UDID WDA runner kill; never run global `adb kill-server`).

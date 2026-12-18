@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_mobile_auto import __version__
+from agent_mobile_auto.assertions import diff_snapshots, evaluate_ui_assertions, load_snapshot
 from agent_mobile_auto.daemon import SessionPool
 from agent_mobile_auto.engine import (
     batch_requires_write,
@@ -17,7 +18,7 @@ from agent_mobile_auto.engine import (
     make_adapter,
     save_tracker,
 )
-from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError
+from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError, UnsupportedActionError
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -32,6 +33,7 @@ from agent_mobile_auto.lease import (
     set_manual_mode,
 )
 from agent_mobile_auto.locators import is_semantic_locator
+from agent_mobile_auto.logcat_audit import audit_logcat, audit_logcat_file
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
@@ -286,6 +288,61 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "mobile_diff_snapshots",
+        "description": "Compute deterministic element-level diff (added, removed, modified) between two UI snapshots or live device states.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before": {
+                    "type": ["object", "string"],
+                    "description": "Before snapshot object, tracker state, XML string, or local file path",
+                },
+                "after": {
+                    "type": ["object", "string"],
+                    "description": "After snapshot object, tracker state, XML string, or local file path (omit to diff against live device observe)",
+                },
+                **_DEVICE_PROPS,
+            },
+        },
+    },
+    {
+        "name": "mobile_assert_ui",
+        "description": "Evaluate deterministic UI assertions (text_exists, text_absent, id_exists, role_count_gte, bounds_within, package_equals) against a snapshot or live device.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "snapshot": {
+                    "type": ["object", "string"],
+                    "description": "Optional snapshot object, XML string, or local file path (omit to capture live snapshot)",
+                },
+                "assertions": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "List of assertion objects with 'type' in {text_exists, text_absent, id_exists, role_count_gte, bounds_within, package_equals}",
+                },
+                "refresh": {"type": "boolean", "default": True},
+            },
+            "required": ["assertions"],
+        },
+    },
+    {
+        "name": "mobile_audit_logcat",
+        "description": "Audit Android logcat text (threadtime/brief/raw) or live device logcat for FATAL EXCEPTION, ANR, native SIGSEGV/SIGABRT crashes, OutOfMemoryError, and StrictMode violations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "log_text": {"type": "string", "description": "Raw Android logcat text dump to audit offline"},
+                "path": {"type": "string", "description": "Optional local file path to an Android logcat dump"},
+                "package": {"type": "string", "description": "Optional Android package name filter"},
+                "lines": {"type": "integer", "default": 1000, "description": "Tail lines when capturing live logcat"},
+                "clear": {"type": "boolean", "default": False, "description": "Clear logcat buffer after live capture"},
+                "allow_strict_mode": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 
@@ -307,6 +364,8 @@ class MobileMcpServer:
         )
 
     def _adapter_and_state(self, args: dict[str, Any]) -> tuple[Any, Path]:
+        if not args.get("platform") or not args.get("device"):
+            raise InvalidArgsError("Tool requires explicit 'platform' and 'device'")
         platform = str(args["platform"]).strip().lower()
         device = str(args["device"]).strip()
         return self.pool.get(
@@ -372,6 +431,65 @@ class MobileMcpServer:
                 return self._text_block(Envelope.success(name, res))
             st = DeviceLease(plat, dev, lock_dir=self.lock_dir).status()
             return self._text_block(Envelope.success(name, st))
+
+        if name == "mobile_diff_snapshots":
+            raw_before = args.get("before")
+            raw_after = args.get("after")
+            if raw_before is not None and raw_after is not None:
+                res = diff_snapshots(load_snapshot(raw_before), load_snapshot(raw_after))
+                return self._text_block(Envelope.success(name, res))
+            adapter, state_path = self._adapter_and_state(args)
+            if raw_before is not None:
+                before_snap = load_snapshot(raw_before)
+                after_snap, _ = adapter.observe(mode="compact")
+                save_tracker(state_path, adapter.tracker)
+            else:
+                prev = adapter.tracker.previous
+                curr = adapter.tracker.latest
+                if curr is None:
+                    raise InvalidArgsError("mobile_diff_snapshots requires 'before' or an existing observed snapshot")
+                if prev is None:
+                    prev = curr
+                    curr, _ = adapter.observe(mode="compact")
+                    save_tracker(state_path, adapter.tracker)
+                before_snap, after_snap = prev, curr
+            return self._text_block(Envelope.success(name, diff_snapshots(before_snap, after_snap)))
+
+        if name == "mobile_assert_ui":
+            assertions = args.get("assertions")
+            if not isinstance(assertions, list) or not assertions:
+                raise InvalidArgsError("mobile_assert_ui requires a non-empty 'assertions' list")
+            raw_snap = args.get("snapshot")
+            if raw_snap is not None:
+                res = evaluate_ui_assertions(load_snapshot(raw_snap), assertions)
+                return self._text_block(Envelope.success(name, res))
+            adapter, state_path = self._adapter_and_state(args)
+            if bool(args.get("refresh", True)) or adapter.tracker.latest is None:
+                snap, _ = adapter.observe(mode="compact")
+                save_tracker(state_path, adapter.tracker)
+            else:
+                snap = adapter.tracker.latest
+            res = evaluate_ui_assertions(snap, assertions)
+            return self._text_block(Envelope.success(name, res))
+
+        if name == "mobile_audit_logcat":
+            pkg = str(args["package"]).strip() if args.get("package") else None
+            fail_strict = not bool(args.get("allow_strict_mode", False))
+            if args.get("log_text") is not None:
+                res = audit_logcat(str(args["log_text"]), package=pkg, fail_on_strict_mode=fail_strict)
+                return self._text_block(Envelope.success(name, res))
+            if args.get("path") is not None:
+                res = audit_logcat_file(str(args["path"]), package=pkg, fail_on_strict_mode=fail_strict)
+                return self._text_block(Envelope.success(name, res))
+            adapter, _ = self._adapter_and_state(args)
+            if adapter.platform != "android":
+                raise UnsupportedActionError("mobile_audit_logcat is only supported on Android devices")
+            raw_log = adapter.dump_logcat(
+                lines=int(args.get("lines", 1000)),
+                clear=bool(args.get("clear", False)),
+            )
+            res = audit_logcat(raw_log, package=pkg, fail_on_strict_mode=fail_strict)
+            return self._text_block(Envelope.success(name, res))
 
         adapter, state_path = self._adapter_and_state(args)
 

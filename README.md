@@ -37,7 +37,8 @@
 | **语义定位器 + App `learnings/` + Code-First `exec`（v0.2 ego-lite 范式）** | 支持 `role:Button[name="微信"]`、`text~="Wi-Fi"`、`id:search_bar >> nth=0`；按 App 包名自动加载 `learnings/` 避坑经验（如微信自动切 Socket+剪贴板快路径）；`agent-mobile exec` 单会话执行带 `if/for` 分支的受控 Python 片段，把 8 轮交互压成 1 轮 |
 | **归一化坐标 + 画面感知哈希 Diff + Deep-Link** | 支持 `--rx / --ry`（`0.0–1.0`）跨分辨率通吃、Pillow 64-bit dHash 动作后验画面变化（`--verify-frame-change`），以及 `open-url` Deep-Link / Android Intent 直达内页 |
 | **零副作用热连接 Daemon + MCP 共享连接池（v0.3）** | 严格仅绑 `127.0.0.1` + Bearer Token + 空闲 15 分钟自动退出的本机常驻 Daemon，复用热设备连接与缓存消除 CLI 冷启动；MCP Server 内置同款 `SessionPool`；可选零录屏发热的 `scrcpy` 纯 Control Socket（`video=false audio=false`）实现 `<15ms` 触摸注入 |
-| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`）；内置零依赖 stdio MCP Server（17 个 `mobile_*` 工具） |
+| **结构化 Diff + 确定性断言 + Logcat 审计 + Trace 编排（v0.4）** | `diff-snapshot` 按 `resource_id` / `role+text` / `ref` 稳定键计算增删改与 `changed`；`assert-ui` 支持 `text_exists` / `text_absent` / `id_exists` / `role_count_gte` / `bounds_within` / `package_equals` 6 类确定性断言；`logcat-audit` 解析 `threadtime`/`brief`/`raw` 并捕获 `FATAL EXCEPTION` / `ANR` / `SIGSEGV` / `SIGABRT` / `OutOfMemoryError` / `StrictMode`；`export-workflow` 将录制 Trace 编译为 `runner.py` 兼容 JSON 流水线或带断言检查点的确定性 Python 回放脚本 |
+| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`、`assert`）；内置零依赖 stdio MCP Server（20 个 `mobile_*` 工具） |
 
 ---
 
@@ -138,6 +139,13 @@ uv run agent-mobile daemon stop
 uv run agent-mobile lease --platform android --device <SERIAL> --manual
 uv run agent-mobile lease --platform android --device <SERIAL> --release
 uv run agent-mobile lease --platform android --device <SERIAL> --recover
+
+# 12. 快照结构化 Diff、确定性 UI 断言、Logcat 崩溃审计与 Trace 编译（v0.4）
+uv run agent-mobile diff-snapshot --before before.json --after after.json
+uv run agent-mobile assert-ui --snapshot after.json --text-exists "Connected" --package com.android.settings
+uv run agent-mobile logcat-audit --file logcat.txt --package com.example.app
+uv run agent-mobile logcat-audit --platform android --device <SERIAL> --package com.example.app --lines 1000
+uv run agent-mobile export-workflow --file trace.json --format python --out replay_flow.py
 ```
 
 > **PowerShell 提示**：在 PowerShell 中请用单引号包裹带 `@` 的引用（如 `'@snap-1-0001:e03'`），避免被识别为 splatting 语法。
@@ -180,13 +188,14 @@ echo '[
 }
 ```
 
-### 暴露的 MCP 工具（17 个）
+### 暴露的 MCP 工具（20 个）
 
 | 类别 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | 发现与体检 | `mobile_devices`, `mobile_doctor`, `mobile_learnings` | 列举设备、健康检查、能力矩阵与 App `learnings/` 知识库 |
-| 观察与视觉 | `mobile_observe`, `mobile_find`, `mobile_wait`, `mobile_screenshot` | L1/L2 快照、语义查找、轮询等待、原始/SoM 标注截图（直接返回 `image` content block） |
+| 观察与视觉 | `mobile_observe`, `mobile_find`, `mobile_wait`, `mobile_screenshot`, `mobile_diff_snapshots` | L1/L2 快照、语义查找、轮询等待、原始/SoM 标注截图（直接返回 `image` content block）与结构化快照 Diff |
 | 交互动作 | `mobile_tap`, `mobile_long_press`, `mobile_swipe`, `mobile_type`, `mobile_press_key` | 支持语义定位器 / `@snap:ref` / 归一化坐标 `(rx, ry)` + 画面 dHash 核验、滑动、Unicode 三级输入、按键 |
+| 断言与诊断 | `mobile_assert_ui`, `mobile_audit_logcat` | 6 类确定性 UI 断言（离线快照或真机实时评估）与 Android Logcat 崩溃/ANR/OOM/StrictMode 审计 |
 | 应用与编排 | `mobile_app`, `mobile_open_url`, `mobile_lease`, `mobile_batch`, `mobile_exec` | 应用启停/列表、Deep-Link 直达、人工接管锁与隔离恢复、`batch` 流水线与 Code-First `exec` 运行器 |
 
 ### 给 AI Agent 的内置 Skill
