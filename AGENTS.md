@@ -10,7 +10,8 @@ Repository instructions for AI coding agents working on `agent-mobile-auto`.
 4. **Ambiguous timeouts**: post-dispatch network timeouts/disconnects return `state="NEEDS_REVIEW"` and bump snapshot generation — never auto-replay mutations.
 5. **Loopback-only iOS WDA**: reject non-loopback WDA hosts; enforce port-to-UDID and iOS version fail-closed ownership checks (`PortOwnershipError`).
 6. **Deterministic verification & zero leakage**: UI diffs (`diff_snapshots`), UI assertions (`evaluate_ui_assertions`), logcat audits (`audit_logcat`), and compiled workflow exports (`recorder.py`) must remain deterministic and offline-testable.
-7. **Zero secrets/PII in Git**: never commit real serials, UDIDs, signing certificates, `.ipa`/`.apk` binaries, company names, local machine paths, or private screenshots (`tests/test_security_clean.py` enforces clean releases).
+7. **Warm sessions & OEM IME safety**: prefer warm MCP / loopback daemon sessions (or `batch --receipt` / `exec`) over cold `u2.connect()` one-liners; never call `set_input_ime(True)` / `set_fastinput_ime(True)` silently on OEM ROMs (prefer `prefer_native_set_text` with clipboard paste fallback).
+8. **Zero secrets/PII in Git**: never commit real serials, UDIDs, signing certificates, `.ipa`/`.apk` binaries, company names, local machine paths, or private screenshots (`tests/test_security_clean.py` enforces clean releases).
 
 ## Verification Gate
 

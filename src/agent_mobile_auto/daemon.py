@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -32,7 +33,7 @@ from agent_mobile_auto.engine import (
     make_adapter,
     save_tracker,
 )
-from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError
+from agent_mobile_auto.errors import ErrorCode, InvalidArgsError, MobileAutoError
 from agent_mobile_auto.lease import (
     DeviceLease,
     clear_manual_mode,
@@ -188,6 +189,20 @@ class SessionPool:
             ]
 
 
+def _call_tap_with_verify(fn: Any, *args: Any, adapter: Any, verify: bool | None) -> Any:
+    if verify is None:
+        return fn(*args)
+    try:
+        return fn(*args, verify=verify)
+    except TypeError:
+        orig_v = adapter.verify_before_tap
+        adapter.verify_before_tap = verify
+        try:
+            return fn(*args)
+        finally:
+            adapter.verify_before_tap = orig_v
+
+
 class MobileDaemon:
     """Loopback HTTP JSON daemon keeping warm device connections across CLI calls."""
 
@@ -237,6 +252,7 @@ class MobileDaemon:
                             "port": self.bound_port,
                             "uptime_s": round(time.monotonic() - self.started_at, 1),
                             "idle_s": round(time.monotonic() - self._last_activity, 1),
+                            "batch_receipt": True,
                             "sessions": self.pool.active_sessions(),
                         },
                     ),
@@ -334,13 +350,16 @@ class MobileDaemon:
                         refresh=bool(params.get("refresh", True)),
                     )
                 else:
-                    snap, matches = adapter.find(
+                    if bool(params.get("refresh", True)) or adapter.tracker.latest is None:
+                        snap, _ = adapter.observe(mode="full")
+                    else:
+                        snap = adapter.tracker.latest
+                    matches = snap.find(
                         text=params.get("text"),
                         exact=bool(params.get("exact", False)),
                         role=params.get("role"),
                         resource_id=params.get("resource_id"),
                         interactive_only=bool(params.get("interactive_only", False)),
-                        refresh=bool(params.get("refresh", True)),
                     )
                 save_tracker(state_path, adapter.tracker)
                 return (
@@ -488,6 +507,7 @@ class MobileDaemon:
                         adapter,
                         params["steps"],
                         stop_on_error=bool(params.get("stop_on_error", True)),
+                        receipt=bool(params.get("receipt", False)),
                     )
                     res_dict["via_daemon"] = True
                     save_tracker(state_path, adapter.tracker)
@@ -502,15 +522,38 @@ class MobileDaemon:
                 if command == "tap":
                     before_png = adapter.screenshot() if bool(params.get("verify_frame_change", False)) else None
                     raw_ref = params.get("ref") or params.get("target")
+                    verify_opt = bool(params["verify_before_tap"]) if "verify_before_tap" in params else None
                     if raw_ref and is_semantic_locator(str(raw_ref)):
-                        res = adapter.tap_locator(str(raw_ref), refresh=True)
+                        orig_v = adapter.verify_before_tap
+                        if verify_opt is not None:
+                            adapter.verify_before_tap = verify_opt
+                        try:
+                            res = adapter.tap_locator(str(raw_ref), refresh=True)
+                        finally:
+                            adapter.verify_before_tap = orig_v
                     elif raw_ref:
                         sid, rid = parse_scoped_ref(str(raw_ref), params.get("snapshot_id"))
-                        res = adapter.tap(rid, sid)
+                        res = _call_tap_with_verify(
+                            adapter.tap, rid, sid, adapter=adapter, verify=verify_opt
+                        )
                     elif params.get("rx") is not None and params.get("ry") is not None:
-                        res = adapter.tap_rel(float(params["rx"]), float(params["ry"]), params.get("snapshot_id"))
+                        res = _call_tap_with_verify(
+                            adapter.tap_rel,
+                            float(params["rx"]),
+                            float(params["ry"]),
+                            params.get("snapshot_id"),
+                            adapter=adapter,
+                            verify=verify_opt,
+                        )
                     elif params.get("x") is not None and params.get("y") is not None and params.get("snapshot_id"):
-                        res = adapter.tap_xy(int(params["x"]), int(params["y"]), str(params["snapshot_id"]))
+                        res = _call_tap_with_verify(
+                            adapter.tap_xy,
+                            int(params["x"]),
+                            int(params["y"]),
+                            str(params["snapshot_id"]),
+                            adapter=adapter,
+                            verify=verify_opt,
+                        )
                     else:
                         raise InvalidArgsError("tap requires locator, ref, (rx,ry), or (x,y,snapshot_id)")
                     if before_png is not None:
@@ -526,12 +569,21 @@ class MobileDaemon:
                     else:
                         sid, rid = parse_scoped_ref(raw_ref, params.get("snapshot_id"))
                         res = adapter.long_press(rid, sid, duration_ms=int(params.get("duration_ms", 800)))
-                elif command == "swipe":
-                    res = adapter.swipe(
-                        params["direction"],
-                        distance=float(params.get("distance", 0.5)),
-                        duration_ms=int(params.get("duration_ms", 300)),
-                    )
+                elif command in {"swipe", "swipe_xy"}:
+                    if all(params.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+                        res = adapter.swipe_xy(
+                            int(params["x1"]),
+                            int(params["y1"]),
+                            int(params["x2"]),
+                            int(params["y2"]),
+                            duration_ms=int(params.get("duration_ms", 300)),
+                        )
+                    else:
+                        res = adapter.swipe(
+                            params["direction"],
+                            distance=float(params.get("distance", 0.5)),
+                            duration_ms=int(params.get("duration_ms", 300)),
+                        )
                 elif command == "type":
                     res = adapter.type_text(str(params["text"]), clear=bool(params.get("clear", False)))
                 elif command == "press-key":
@@ -615,6 +667,7 @@ class MobileDaemon:
             "token": self.token,
             "version": __version__,
             "idle_timeout_s": self.idle_timeout_s,
+            "batch_receipt": True,
         }
         _write_daemon_info(info, self.data_dir)
 
@@ -663,27 +716,51 @@ def call_daemon(
     *,
     data_dir: Path | str | None = None,
     timeout: float = 60.0,
+    info: dict[str, Any] | None = None,
+    mutating: bool = False,
 ) -> tuple[dict[str, Any], int] | None:
     """Send a command to a running loopback daemon; return None if no live daemon is present."""
-    info = read_daemon_info(data_dir)
     if info is None:
+        info = read_daemon_info(data_dir)
+    if info is None or info.get("host") != "127.0.0.1":
         return None
-    url = f"http://{info['host']}:{info['port']}/rpc"
+    try:
+        port = int(info["port"])
+        token = info["token"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (0 < port < 65536) or not isinstance(token, str) or not token:
+        return None
+    url = f"http://127.0.0.1:{port}/rpc"
     payload = json.dumps({"command": command, "params": params or {}}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {info['token']}",
+            "Authorization": f"Bearer {token}",
         },
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
-            return parsed["envelope"], int(parsed.get("exit_code", 0))
-    except (urllib.error.URLError, TimeoutError, OSError, KeyError, json.JSONDecodeError):
+            env = parsed["envelope"]
+            if not isinstance(env, dict):
+                raise ValueError("Invalid daemon response envelope")
+            return env, int(parsed["exit_code"])
+    except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError) as exc:
+        if mutating and not (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ConnectionRefusedError)
+        ):
+            err_env = Envelope.failure(
+                command,
+                RuntimeError("daemon_response_lost"),
+                code=ErrorCode.NEEDS_REVIEW,
+                retryable=False,
+                details={"state": "NEEDS_REVIEW", "error": "daemon_response_lost"},
+            )
+            return err_env.to_dict(), 1
         return None
 
 

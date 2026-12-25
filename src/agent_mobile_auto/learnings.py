@@ -25,6 +25,7 @@ class AppLearning:
     prefer_adb_input: bool = False
     prefer_adb_screenshot: bool = False
     prefer_clipboard_input: bool = False
+    prefer_native_set_text: bool = False
     notes: list[str] = field(default_factory=list)
     locators: dict[str, str] = field(default_factory=dict)
     relative_regions: dict[str, list[float]] = field(default_factory=dict)
@@ -43,6 +44,7 @@ class AppLearning:
             prefer_adb_input=bool(data.get("prefer_adb_input", False)),
             prefer_adb_screenshot=bool(data.get("prefer_adb_screenshot", False)),
             prefer_clipboard_input=bool(data.get("prefer_clipboard_input", False)),
+            prefer_native_set_text=bool(data.get("prefer_native_set_text", False)),
             notes=[str(n) for n in data.get("notes", [])],
             locators={str(k): str(v) for k, v in (data.get("locators") or {}).items()},
             relative_regions={

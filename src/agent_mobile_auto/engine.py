@@ -25,6 +25,7 @@ MUTATING_BATCH_ACTIONS = frozenset(
         "tap_rel",
         "long_press",
         "swipe",
+        "swipe_xy",
         "type",
         "type_text",
         "input",
@@ -80,6 +81,10 @@ def list_all_devices() -> dict[str, Any]:
     return {"android": android_devices, "ios": ios_devices}
 
 
+def _combine_output(res: subprocess.CompletedProcess[str]) -> str:
+    return "\n".join(part.strip() for part in (res.stdout, res.stderr) if part and part.strip())
+
+
 def adb_pair(host_port: str, code: str, *, timeout: float = 20.0) -> dict[str, Any]:
     """Pair an Android 11+ device over WLAN wireless debugging."""
     res = subprocess.run(
@@ -90,7 +95,7 @@ def adb_pair(host_port: str, code: str, *, timeout: float = 20.0) -> dict[str, A
         timeout=timeout,
         check=False,
     )
-    out = (res.stdout or res.stderr).strip()
+    out = _combine_output(res)
     return {"ok": res.returncode == 0 and "successfully paired" in out.lower(), "output": out}
 
 
@@ -104,27 +109,61 @@ def adb_connect(host_port: str, *, timeout: float = 15.0) -> dict[str, Any]:
         timeout=timeout,
         check=False,
     )
-    out = (res.stdout or res.stderr).strip()
-    ok = res.returncode == 0 and ("connected to" in out.lower() or "already connected" in out.lower())
+    out = _combine_output(res)
+    low = out.lower()
+    ok = (
+        res.returncode == 0
+        and ("connected to" in low or "already connected" in low)
+        and "failed to connect" not in low
+        and "cannot connect" not in low
+    )
     return {"ok": ok, "output": out}
 
 
-def adb_mdns_services(*, timeout: float = 10.0) -> list[dict[str, str]]:
-    """List Android wireless debugging endpoints discovered via mDNS."""
-    out = subprocess.check_output(
-        [resolve_adb_exe(), "mdns", "services"],
-        text=True,
-        errors="ignore",
-        timeout=timeout,
-    )
+def _parse_mdns_services(out: str) -> list[dict[str, str]]:
     services: list[dict[str, str]] = []
     for line in out.splitlines():
         line = line.strip()
-        if not line or line.lower().startswith("list of "):
+        if not line or line.startswith("*") or line.lower().startswith("list of "):
             continue
         parts = line.split()
         if len(parts) >= 3:
             services.append({"name": parts[0], "service": parts[1], "endpoint": parts[2]})
+    return services
+
+
+def adb_mdns_services(*, timeout: float = 10.0, wait_seconds: float = 2.0) -> list[dict[str, str]]:
+    """List Android wireless debugging endpoints discovered via mDNS."""
+    exe = resolve_adb_exe()
+    res = subprocess.run(
+        [exe, "mdns", "services"],
+        capture_output=True,
+        text=True,
+        errors="ignore",
+        timeout=timeout,
+        check=False,
+    )
+    out = _combine_output(res)
+    if res.returncode != 0:
+        raise RuntimeError(out or f"adb mdns services failed (rc={res.returncode})")
+
+    services = _parse_mdns_services(out)
+    if not services and wait_seconds > 0:
+        delay = min(float(wait_seconds), max(0.0, float(timeout) / 2.0))
+        if delay > 0:
+            time.sleep(delay)
+        res2 = subprocess.run(
+            [exe, "mdns", "services"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=timeout,
+            check=False,
+        )
+        out2 = _combine_output(res2)
+        if res2.returncode != 0:
+            raise RuntimeError(out2 or f"adb mdns services failed (rc={res2.returncode})")
+        services = _parse_mdns_services(out2)
     return services
 
 
@@ -212,13 +251,18 @@ def execute_batch(
     steps: list[dict[str, Any]],
     *,
     stop_on_error: bool = True,
+    receipt: bool = False,
 ) -> dict[str, Any]:
     """Execute a multi-step action pipeline within a single live adapter session."""
     if not isinstance(steps, list) or not steps:
         raise InvalidArgsError("batch steps must be a non-empty JSON array")
 
     results: list[dict[str, Any]] = []
-    all_ok = True
+    completed = 0
+    failures = 0
+    first_failure: dict[str, Any] | None = None
+    state = "SUCCESS"
+    started = time.perf_counter()
 
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -231,36 +275,45 @@ def execute_batch(
         try:
             verify_frame = bool(step.get("verify_frame_change", False))
             before_png = adapter.screenshot() if verify_frame else None
-            out = _run_single_batch_step(adapter, action, step)
-            if verify_frame and before_png is not None:
+            out = _run_single_batch_step(adapter, action, step, include_details=not receipt)
+            uncertain = out.get("state") == "NEEDS_REVIEW"
+            if before_png is not None and not uncertain:
                 threshold = int(step.get("frame_threshold", 3))
                 out["frame_diff"] = adapter.verify_frame_change(before_png, threshold=threshold)
-            ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            step_ok = bool(out.get("ok", True))
-            results.append({"index": idx, "action": action, "ok": step_ok, "ms": ms, "result": out})
-            if not step_ok:
-                all_ok = False
-                if stop_on_error:
-                    break
+            step_ok = bool(out.get("ok", True)) and not uncertain
+            details: dict[str, Any] = {"result": out}
         except Exception as exc:
+            uncertain = False
+            step_ok = False
+            details = {"error": str(exc)}
+
+        completed += 1
+        if not receipt:
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            all_ok = False
-            results.append(
-                {
-                    "index": idx,
-                    "action": action,
-                    "ok": False,
-                    "ms": ms,
-                    "error": str(exc),
-                }
-            )
-            if stop_on_error:
+            results.append({"index": idx, "action": action, "ok": step_ok, "ms": ms, **details})
+        if not step_ok:
+            failures += 1
+            if first_failure is None:
+                first_failure = {"index": idx, "action": action[:64]}
+            state = "NEEDS_REVIEW" if uncertain else "FAILED"
+            if stop_on_error or uncertain:
                 break
 
-    return {
-        "ok": all_ok,
-        "completed": len(results),
+    summary: dict[str, Any] = {
+        "ok": failures == 0,
+        "completed": completed,
         "total": len(steps),
+    }
+    if receipt:
+        return {
+            **summary,
+            "state": state,
+            "failures": failures,
+            "first_failure": first_failure,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+        }
+    return {
+        **summary,
         "steps": results,
     }
 
@@ -279,11 +332,15 @@ def _run_single_batch_step(
     adapter: AndroidAdapter | IosAdapter,
     action: str,
     step: dict[str, Any],
+    *,
+    include_details: bool = True,
 ) -> dict[str, Any]:
     if action == "observe":
-        mode = step.get("mode", "compact")
+        mode = step.get("mode", "compact") if include_details else "full"
         interactive_only = bool(step.get("interactive_only", False))
         snap, rendered = adapter.observe(mode=mode, interactive_only=interactive_only)
+        if not include_details:
+            return {"ok": True}
         return {
             "ok": True,
             "snapshot_id": snap.snapshot_id,
@@ -300,14 +357,20 @@ def _run_single_batch_step(
                 refresh=bool(step.get("refresh", False)),
             )
         else:
-            snap, matches = adapter.find(
+            if step.get("refresh") or adapter.tracker.latest is None:
+                snap, _ = adapter.observe(mode="full")
+            else:
+                snap = adapter.tracker.latest
+            assert snap is not None
+            matches = snap.find(
                 text=step.get("text"),
                 exact=bool(step.get("exact", False)),
                 role=step.get("role"),
                 resource_id=step.get("resource_id"),
                 interactive_only=bool(step.get("interactive_only", False)),
-                refresh=bool(step.get("refresh", False)),
             )
+        if not include_details:
+            return {"ok": True}
         return {
             "ok": True,
             "snapshot_id": snap.snapshot_id,
@@ -363,25 +426,35 @@ def _run_single_batch_step(
 
     if action == "tap_rel":
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
-        orig_verify = adapter.verify_before_tap
         if step.get("verify") is False:
-            adapter.verify_before_tap = False
-        try:
-            return adapter.tap_rel(float(step["rx"]), float(step["ry"]), explicit_snap).to_dict()
-        finally:
-            adapter.verify_before_tap = orig_verify
+            try:
+                return adapter.tap_rel(
+                    float(step["rx"]), float(step["ry"]), explicit_snap, verify=False
+                ).to_dict()
+            except TypeError:
+                orig_verify = adapter.verify_before_tap
+                adapter.verify_before_tap = False
+                try:
+                    return adapter.tap_rel(float(step["rx"]), float(step["ry"]), explicit_snap).to_dict()
+                finally:
+                    adapter.verify_before_tap = orig_verify
+        return adapter.tap_rel(float(step["rx"]), float(step["ry"]), explicit_snap).to_dict()
 
     if action == "tap_xy":
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
         if not explicit_snap:
             raise InvalidArgsError("batch tap_xy requires snapshot_id (or 'latest')")
-        orig_verify = adapter.verify_before_tap
         if step.get("verify") is False:
-            adapter.verify_before_tap = False
-        try:
-            return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
-        finally:
-            adapter.verify_before_tap = orig_verify
+            try:
+                return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap, verify=False).to_dict()
+            except TypeError:
+                orig_verify = adapter.verify_before_tap
+                adapter.verify_before_tap = False
+                try:
+                    return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
+                finally:
+                    adapter.verify_before_tap = orig_verify
+        return adapter.tap_xy(int(step["x"]), int(step["y"]), explicit_snap).to_dict()
 
     if action == "long_press":
         explicit_snap = _resolve_batch_snapshot_id(adapter, step.get("snapshot_id"))
@@ -400,6 +473,15 @@ def _run_single_batch_step(
         return adapter.swipe(
             step["direction"],
             distance=float(step.get("distance", 0.5)),
+            duration_ms=int(step.get("duration_ms", 300)),
+        ).to_dict()
+
+    if action == "swipe_xy":
+        return adapter.swipe_xy(
+            int(step["x1"]),
+            int(step["y1"]),
+            int(step["x2"]),
+            int(step["y2"]),
             duration_ms=int(step.get("duration_ms", 300)),
         ).to_dict()
 

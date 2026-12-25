@@ -19,7 +19,9 @@ Drive real Android (`uiautomator2` persistent RPC / `adb` fallback) and non-jail
    - Use semantic locators (`role:Button[name="Wi-Fi"]`, `text~="Search"`, `id:main`) or scoped refs (`@<snapshot_id>:e01`).
    - Use normalized coordinates (`--rx 0.83 --ry 0.078`) + `--verify-frame-change` for accessibility-shielded apps (WeChat/Flutter/games); inspect `agent-mobile learnings show <pkg>` first.
    - Use `agent-mobile open-url --url <uri>` for Deep-Link / Android intent shortcuts.
-   - Combine multi-step sequences into `agent-mobile batch --stdin` or conditional workflows into `agent-mobile exec --code "..."` to keep a single session and lease.
+   - Combine multi-step sequences into `agent-mobile batch --stdin` (add `--receipt` when only status/timing is needed) or conditional workflows into `agent-mobile exec --code "..."` to keep a single session and lease.
+   - Prefer warm sessions (stdio MCP > persistent loopback daemon > single-shot `exec`/`batch`) over repeated cold `u2.connect()` scripts.
+   - Use `agent-mobile wifi mdns --wait 2.0` to discover wireless debugging endpoints, `agent-mobile files {push,pull,ls,rm} --device <serial>` for targeted file ops (`--yes` required for `rm`), and `agent-mobile call {state,dial,hangup,dtmf} --device <serial>` for leased telephony actions.
 5. **Verify, audit, and export deterministic workflows**:
    - Diff UI states cleanly with `agent-mobile diff-snapshot --before ... --after ...` (or MCP `mobile_diff_snapshots`).
    - Enforce deterministic postconditions via `agent-mobile assert-ui` (supports `text_exists`, `text_absent`, `id_exists`, `role_count_gte`, `bounds_within`, `package_equals`) or `mobile.assert_ui(...)` inside `exec`.
@@ -32,6 +34,7 @@ Drive real Android (`uiautomator2` persistent RPC / `adb` fallback) and non-jail
 
 ## Hard Boundaries
 
+- Never call `u2.set_fastinput_ime(True)` / `set_input_ime(True)` silently on ColorOS/HyperOS devices (triggers blocking APK install stalls); rely on `prefer_native_set_text` (`focused.set_text` + clipboard paste fallback).
 - Keep payments, checkout submissions, authentication/2FA, lockscreen unlock, and iOS Developer Trust strictly user-controlled.
 - Keep WDA bound strictly to `127.0.0.1` / `localhost`.
 - Never commit device serials, UDIDs, signing assets, certificates, or private screenshots into Git.

@@ -299,6 +299,14 @@ class DeviceLease:
                 self._filelock.release()
             raise
 
+    def invalidate_snapshots(self, reason: str) -> None:
+        """Advance the device epoch while this lease owns the device lock."""
+        with self._state_lock:
+            if not self._held:
+                raise LeaseError("A held device lease is required to invalidate snapshots")
+            path = _epoch_path(self.platform, self.device_id, lock_dir=self.lock_dir)
+            _bump_epoch_unlocked(path, reason=reason)
+
     def heartbeat(self) -> dict[str, Any] | None:
         with self._state_lock:
             if not self._held or self._meta is None or self._stop_hb.is_set():

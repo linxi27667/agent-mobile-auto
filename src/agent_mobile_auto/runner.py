@@ -43,6 +43,11 @@ class MobileSession:
     def latest(self) -> UISnapshot | None:
         return self._adapter.tracker.latest
 
+    @property
+    def elements(self) -> list[UIElement]:
+        latest = self._adapter.tracker.latest
+        return list(latest.elements) if latest is not None else []
+
     def log(self, *parts: Any) -> None:
         self.logs.append(" ".join(str(p) for p in parts))
 
@@ -164,17 +169,21 @@ class MobileSession:
         t0 = time.perf_counter()
         sid = snapshot_id
         if sid is None:
-            if self._adapter.tracker.latest is None:
-                self.observe()
-            assert self._adapter.tracker.latest is not None
-            sid = self._adapter.tracker.latest.snapshot_id
-        orig_verify = self._adapter.verify_before_tap
-        if not verify:
-            self._adapter.verify_before_tap = False
+            latest = self._adapter.tracker.latest
+            if latest is not None and latest.generation == self._adapter.tracker.generation:
+                sid = latest.snapshot_id
+            else:
+                sid = self.observe(mode="full").snapshot_id
         try:
-            res = self._adapter.tap_xy(int(x), int(y), sid)
-        finally:
-            self._adapter.verify_before_tap = orig_verify
+            res = self._adapter.tap_xy(int(x), int(y), sid, verify=verify)  # type: ignore[call-arg]
+        except TypeError:
+            orig_verify = self._adapter.verify_before_tap
+            if not verify:
+                self._adapter.verify_before_tap = False
+            try:
+                res = self._adapter.tap_xy(int(x), int(y), sid)
+            finally:
+                self._adapter.verify_before_tap = orig_verify
         out = res.to_dict()
         self._record("tap_xy", t0, res.ok, out["detail"])
         return out
@@ -190,13 +199,16 @@ class MobileSession:
         """Tap normalized relative coordinates (0.0..1.0)."""
         t0 = time.perf_counter()
         sid = snapshot_id or (self._adapter.tracker.latest.snapshot_id if self._adapter.tracker.latest else None)
-        orig_verify = self._adapter.verify_before_tap
-        if not verify:
-            self._adapter.verify_before_tap = False
         try:
-            res = self._adapter.tap_rel(rx, ry, sid)
-        finally:
-            self._adapter.verify_before_tap = orig_verify
+            res = self._adapter.tap_rel(rx, ry, sid, verify=verify)  # type: ignore[call-arg]
+        except TypeError:
+            orig_verify = self._adapter.verify_before_tap
+            if not verify:
+                self._adapter.verify_before_tap = False
+            try:
+                res = self._adapter.tap_rel(rx, ry, sid)
+            finally:
+                self._adapter.verify_before_tap = orig_verify
         out = res.to_dict()
         self._record("tap_rel", t0, res.ok, out["detail"])
         return out
@@ -241,6 +253,42 @@ class MobileSession:
         out = res.to_dict()
         self._record("swipe", t0, res.ok, out["detail"])
         return out
+
+    def swipe_xy(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 300,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        res = self._adapter.swipe_xy(int(x1), int(y1), int(x2), int(y2), duration_ms=int(duration_ms))
+        out = res.to_dict()
+        self._record("swipe_xy", t0, res.ok, out["detail"])
+        return out
+
+    def dump_xml(self, *, compressed: bool = True) -> str:
+        t0 = time.perf_counter()
+        if hasattr(self._adapter, "dump_xml"):
+            xml = str(self._adapter.dump_xml(compressed=compressed))  # type: ignore[union-attr]
+        else:
+            xml = self._adapter.observe(mode="full")[0].raw_xml
+        self._record("dump_xml", t0, True, {"bytes": len(xml)})
+        return xml
+
+    def toast(self, *, timeout_s: float = 0.2, reset: bool = False) -> str:
+        t0 = time.perf_counter()
+        fn = getattr(self._adapter, "get_toast", None)
+        msg = str(fn(timeout_s=timeout_s, reset=reset) or "") if callable(fn) else ""
+        self._record("toast", t0, True, {"len": len(msg)})
+        return msg
+
+    def reset_toast(self) -> None:
+        fn = getattr(self._adapter, "reset_toast", None)
+        if callable(fn):
+            fn()
 
     def type(self, text: str, *, clear: bool = False) -> dict[str, Any]:
         t0 = time.perf_counter()

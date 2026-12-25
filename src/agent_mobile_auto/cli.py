@@ -15,6 +15,7 @@ from agent_mobile_auto.daemon import (
     DEFAULT_IDLE_TIMEOUT_S,
     MobileDaemon,
     call_daemon,
+    read_daemon_info,
     spawn_detached_daemon,
 )
 from agent_mobile_auto.engine import (
@@ -29,11 +30,13 @@ from agent_mobile_auto.engine import (
     save_tracker,
 )
 from agent_mobile_auto.errors import (
+    ErrorCode,
     InvalidArgsError,
     LeaseError,
     MobileAutoError,
     UnsupportedActionError,
 )
+from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -55,6 +58,7 @@ from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.recorder import export_workflow
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
+from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
 
 
 def _configure_stdio() -> None:
@@ -101,7 +105,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_wpair.add_argument("code", help="6-digit pairing code")
     p_wconn = wifi_sub.add_parser("connect", help="Connect to an Android wireless debugging IP:PORT")
     p_wconn.add_argument("endpoint", help="IP:PORT shown on the Wireless Debugging screen")
-    wifi_sub.add_parser("mdns", help="Discover Android wireless debugging endpoints on local LAN via mDNS")
+    p_wmdns = wifi_sub.add_parser("mdns", help="Discover Android wireless debugging endpoints on local LAN via mDNS")
+    p_wmdns.add_argument(
+        "--wait",
+        type=float,
+        default=2.0,
+        help="Seconds to wait on cold start if initial mDNS list is empty (default: 2.0)",
+    )
+
+    p_files = sub.add_parser("files", help="Explicitly targeted Android ADB file push/pull/ls/rm primitives")
+    files_sub = p_files.add_subparsers(dest="files_cmd", required=True)
+    p_fp = files_sub.add_parser("push", help="Push a local file to a target Android device")
+    p_fp.add_argument("--device", required=True, help="Explicit Android ADB serial")
+    p_fp.add_argument("--lock-dir", type=Path, default=None, help="Optional exclusive lease lock directory")
+    p_fp.add_argument("local_path", type=Path, help="Local source file path")
+    p_fp.add_argument("remote_path", help="Remote POSIX destination file path")
+    p_fp.add_argument("--media-scan", action="store_true", help="Trigger Android MediaScanner broadcast after push")
+    p_fpl = files_sub.add_parser("pull", help="Pull a file from a target Android device")
+    p_fpl.add_argument("--device", required=True, help="Explicit Android ADB serial")
+    p_fpl.add_argument("remote_path", help="Remote POSIX source file path")
+    p_fpl.add_argument("local_path", type=Path, help="Local destination file path")
+    p_fls = files_sub.add_parser("ls", help="List entries inside a remote Android directory")
+    p_fls.add_argument("--device", required=True, help="Explicit Android ADB serial")
+    p_fls.add_argument("remote_dir", help="Remote POSIX directory path")
+    p_frm = files_sub.add_parser("rm", help="Remove a single regular file on a target Android device")
+    p_frm.add_argument("--device", required=True, help="Explicit Android ADB serial")
+    p_frm.add_argument("--lock-dir", type=Path, default=None, help="Optional exclusive lease lock directory")
+    p_frm.add_argument("remote_path", help="Remote POSIX file path")
+    p_frm.add_argument("--yes", action="store_true", help="Required confirmation flag for file removal")
+
+    p_call = sub.add_parser("call", help="Android telephony dial/hangup/state/dtmf with explicit serial")
+    call_sub = p_call.add_subparsers(dest="call_cmd", required=True)
+    p_cd = call_sub.add_parser("dial", help="Initiate call via ACTION_CALL under DeviceLease")
+    p_cd.add_argument("--device", "--serial", dest="serial", required=True, help="Explicit Android ADB serial")
+    p_cd.add_argument("--number", required=True, help="Destination phone number")
+    p_cd.add_argument("--lock-dir", type=Path, default=None)
+    p_ch = call_sub.add_parser("hangup", help="Hang up call via KEYCODE_ENDCALL under DeviceLease")
+    p_ch.add_argument("--device", "--serial", dest="serial", required=True, help="Explicit Android ADB serial")
+    p_ch.add_argument("--lock-dir", type=Path, default=None)
+    p_cs = call_sub.add_parser("state", help="Read-only query of telephony.registry call state")
+    p_cs.add_argument("--device", "--serial", dest="serial", required=True, help="Explicit Android ADB serial")
+    p_cdt = call_sub.add_parser("dtmf", help="Send DTMF digit keyevent under DeviceLease")
+    p_cdt.add_argument("--device", "--serial", dest="serial", required=True, help="Explicit Android ADB serial")
+    p_cdt.add_argument("--digit", required=True, help="DTMF digit (0-9, *, #)")
+    p_cdt.add_argument("--lock-dir", type=Path, default=None)
 
     p_doc = sub.add_parser("doctor", help="Check device health, capabilities, and lease state")
     _add_device_args(p_doc)
@@ -159,11 +206,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_lp.add_argument("--snapshot-id", default=None)
     p_lp.add_argument("--duration-ms", type=int, default=800)
 
-    p_swipe = sub.add_parser("swipe", help="Swipe screen in a direction")
+    p_swipe = sub.add_parser("swipe", help="Swipe screen in a direction or between pixel coordinates")
     _add_device_args(p_swipe)
-    p_swipe.add_argument("--direction", required=True, choices=["up", "down", "left", "right"])
+    p_swipe.add_argument("--direction", default=None, choices=["up", "down", "left", "right"])
     p_swipe.add_argument("--distance", type=float, default=0.5)
     p_swipe.add_argument("--duration-ms", type=int, default=300)
+    p_swipe.add_argument("--x1", type=int, default=None)
+    p_swipe.add_argument("--y1", type=int, default=None)
+    p_swipe.add_argument("--x2", type=int, default=None)
+    p_swipe.add_argument("--y2", type=int, default=None)
 
     p_type = sub.add_parser("type", help="Type Unicode text into the focused element")
     _add_device_args(p_type)
@@ -202,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--stdin", action="store_true", help="Read batch JSON steps from stdin")
     p_batch.add_argument("--file", type=Path, default=None, help="Read batch JSON steps from file")
     p_batch.add_argument("--continue-on-error", action="store_true")
+    p_batch.add_argument("--receipt", action="store_true", help="Return compact status and timing receipt only")
 
     p_exec = sub.add_parser("exec", help="Code-First runner: execute conditional Python workflow in one session")
     _add_device_args(p_exec)
@@ -344,6 +396,9 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
         return None
     if getattr(args, "lock_dir", None) is not None or getattr(args, "state", None) is not None:
         return None
+    info = read_daemon_info()
+    if info is None:
+        return None
     params: dict[str, Any] = {
         "platform": args.platform,
         "device": args.device,
@@ -353,6 +408,7 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
         "signing_expires_at": args.signing_expires_at,
         "verify_before_tap": not args.no_pre_tap_verify,
     }
+    resolved_steps: list[dict[str, Any]] | None = None
     if cmd == "observe":
         params.update({"mode": args.mode, "interactive_only": args.interactive})
     elif cmd == "find":
@@ -413,7 +469,24 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
             }
         )
     elif cmd == "swipe":
-        params.update({"direction": args.direction, "distance": args.distance, "duration_ms": args.duration_ms})
+        if all(getattr(args, k, None) is not None for k in ("x1", "y1", "x2", "y2")):
+            params.update(
+                {
+                    "x1": args.x1,
+                    "y1": args.y1,
+                    "x2": args.x2,
+                    "y2": args.y2,
+                    "duration_ms": args.duration_ms,
+                }
+            )
+        else:
+            params.update(
+                {
+                    "direction": args.direction,
+                    "distance": args.distance,
+                    "duration_ms": args.duration_ms,
+                }
+            )
     elif cmd == "type":
         text_val = sys.stdin.read() if args.stdin else args.text
         if text_val is None:
@@ -426,12 +499,20 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
     elif cmd == "open-url":
         params.update({"url": args.url, "app": args.app})
     elif cmd == "batch":
+        if getattr(args, "receipt", False) and not info.get("batch_receipt"):
+            return None
         raw_batch = args.file.read_text(encoding="utf-8") if args.file else (sys.stdin.read() if args.stdin else "")
         if not raw_batch.strip():
             return None
         parsed = json.loads(raw_batch)
-        steps = parsed["steps"] if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list) else parsed
-        params.update({"steps": steps, "stop_on_error": not args.continue_on_error})
+        resolved_steps = parsed["steps"] if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list) else parsed
+        params.update(
+            {
+                "steps": resolved_steps,
+                "stop_on_error": not args.continue_on_error,
+                "receipt": bool(getattr(args, "receipt", False)),
+            }
+        )
     elif cmd == "exec":
         snippet = args.file.read_text(encoding="utf-8") if args.file else (sys.stdin.read() if args.stdin else args.code)
         if not snippet:
@@ -455,14 +536,26 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
             return None
         params.update({"package": args.package, "lines": args.lines, "clear": args.clear})
 
-    res = call_daemon(cmd, params, timeout=120.0)
+    read_only = cmd in {
+        "doctor",
+        "observe",
+        "find",
+        "wait",
+        "screenshot",
+        "apps",
+        "assert-ui",
+        "diff-snapshot",
+        "logcat-audit",
+    } or (cmd == "batch" and not batch_requires_write(resolved_steps or []))
+    res = call_daemon(cmd, params, timeout=120.0, info=info, mutating=not read_only)
     if res is None:
         return None
     env_dict, exit_code = res
     if cmd == "observe" and getattr(args, "raw", False) and env_dict.get("ok"):
         print(env_dict["data"]["rendered"])
     else:
-        print(json.dumps(env_dict, ensure_ascii=False, indent=2))
+        compact = cmd == "batch" and bool(getattr(args, "receipt", False))
+        print(json.dumps(env_dict, ensure_ascii=False, indent=None if compact else 2))
     return exit_code
 
 
@@ -500,12 +593,80 @@ def main(argv: list[str] | None = None) -> int:
                 res = adb_connect(args.endpoint)
                 _emit(Envelope.success("wifi.connect", res))
                 return 0 if res["ok"] else 1
-            services = adb_mdns_services()
+            services = adb_mdns_services(wait_seconds=args.wait)
             _emit(Envelope.success("wifi.mdns", {"count": len(services), "services": services}))
             return 0
         except Exception as exc:
             _emit(Envelope.failure("wifi", exc))
             return 1
+
+    if cmd == "files":
+        try:
+            if args.files_cmd == "push":
+                lease = ensure_write_allowed(
+                    "android", args.device, task="cli:files.push", lock_dir=args.lock_dir
+                )
+                try:
+                    res = adb_files_push(
+                        args.device,
+                        args.local_path,
+                        args.remote_path,
+                        media_scan=bool(args.media_scan),
+                    )
+                finally:
+                    lease.release()
+            elif args.files_cmd == "pull":
+                res = adb_files_pull(args.device, args.remote_path, args.local_path)
+            elif args.files_cmd == "ls":
+                res = adb_files_ls(args.device, args.remote_dir)
+            elif args.files_cmd == "rm":
+                lease = ensure_write_allowed(
+                    "android", args.device, task="cli:files.rm", lock_dir=args.lock_dir
+                )
+                try:
+                    res = adb_files_rm(args.device, args.remote_path, yes=bool(args.yes))
+                finally:
+                    lease.release()
+            else:
+                raise InvalidArgsError(f"Unknown files subcommand: {args.files_cmd}")
+            _emit(Envelope.success(f"files.{args.files_cmd}", res))
+            return 0 if res.get("ok") else 1
+        except LeaseError as exc:
+            _emit(Envelope.failure(f"files.{args.files_cmd}", exc))
+            return exc.exit_code
+        except Exception as exc:
+            _emit(Envelope.failure(f"files.{args.files_cmd}", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "call":
+        try:
+            if args.call_cmd == "state":
+                res = get_call_state(args.serial)
+            elif args.call_cmd == "dial":
+                res = dial_number(args.serial, args.number, lock_dir=args.lock_dir)
+            elif args.call_cmd == "hangup":
+                res = hangup_call(args.serial, lock_dir=args.lock_dir)
+            elif args.call_cmd == "dtmf":
+                res = send_dtmf(args.serial, args.digit, lock_dir=args.lock_dir)
+            else:
+                raise InvalidArgsError(f"Unknown call subcommand: {args.call_cmd}")
+            if res.get("state") == "BLOCKED":
+                err_code = (
+                    ErrorCode.MANUAL_TAKEOVER
+                    if res.get("code") == str(ErrorCode.MANUAL_TAKEOVER)
+                    else ErrorCode.LEASE_BUSY
+                )
+                err = LeaseError(str(res.get("error") or "device_lease_unavailable"), code=err_code)
+                _emit(Envelope.failure(f"call.{args.call_cmd}", err))
+                return err.exit_code
+            _emit(Envelope.success(f"call.{args.call_cmd}", res))
+            return 0 if res.get("ok") else 1
+        except ValueError as exc:
+            _emit(Envelope.failure(f"call.{args.call_cmd}", InvalidArgsError(str(exc))))
+            return 1
+        except Exception as exc:
+            _emit(Envelope.failure(f"call.{args.call_cmd}", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
     if cmd == "skill":
         print(_load_builtin_skill())
@@ -759,13 +920,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.locator and is_semantic_locator(args.locator):
                 snap, matches = adapter.find_locator(args.locator, refresh=not args.no_refresh)
             else:
-                snap, matches = adapter.find(
+                if not args.no_refresh or adapter.tracker.latest is None:
+                    snap, _ = adapter.observe(mode="full")
+                else:
+                    snap = adapter.tracker.latest
+                matches = snap.find(
                     text=args.text or args.locator,
                     exact=args.exact,
                     role=args.role,
                     resource_id=args.resource_id,
                     interactive_only=args.interactive,
-                    refresh=not args.no_refresh,
                 )
             save_tracker(state_path, adapter.tracker)
             _emit(
@@ -971,9 +1135,15 @@ def main(argv: list[str] | None = None) -> int:
         adapter.connect()
         if cmd == "batch":
             assert batch_steps is not None
-            res_dict = execute_batch(adapter, batch_steps, stop_on_error=not args.continue_on_error)
+            res_dict = execute_batch(
+                adapter,
+                batch_steps,
+                stop_on_error=not args.continue_on_error,
+                receipt=bool(args.receipt),
+            )
             save_tracker(state_path, adapter.tracker)
-            _emit(Envelope.success("batch", res_dict))
+            env = Envelope.success("batch", res_dict)
+            print(json.dumps(env.to_dict(), ensure_ascii=False, indent=None if args.receipt else 2))
             return 0 if res_dict.get("ok") else 1
 
         if cmd == "exec":
@@ -1018,7 +1188,12 @@ def main(argv: list[str] | None = None) -> int:
                 snap_id, ref_id = parse_scoped_ref(raw_ref, args.snapshot_id)
                 res = adapter.long_press(ref_id, snap_id, duration_ms=args.duration_ms)
         elif cmd == "swipe":
-            res = adapter.swipe(args.direction, distance=args.distance, duration_ms=args.duration_ms)
+            if all(getattr(args, k, None) is not None for k in ("x1", "y1", "x2", "y2")):
+                res = adapter.swipe_xy(args.x1, args.y1, args.x2, args.y2, duration_ms=args.duration_ms)
+            elif args.direction:
+                res = adapter.swipe(args.direction, distance=args.distance, duration_ms=args.duration_ms)
+            else:
+                raise InvalidArgsError("swipe requires --direction or (--x1 --y1 --x2 --y2)")
         elif cmd == "type":
             text_val = sys.stdin.read() if args.stdin else args.text
             if text_val is None:

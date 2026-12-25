@@ -1,6 +1,6 @@
 [project]
 name = "agent-mobile-auto"
-version = "0.4.0"
+version = "0.5.0"
 description = "AI-native cross-platform mobile automation engine (Android uiautomator2/ADB + iOS WDA/pymobiledevice3) with compact L1/L2 snapshots, Set-of-Mark overlays, exclusive device leases, batch pipelines, and MCP server."
 readme = "README.md"
 license = { text = "MIT" }

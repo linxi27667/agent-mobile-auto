@@ -134,14 +134,27 @@ class _BaseAdapter:
         *,
         refresh: bool = False,
     ) -> tuple[UISnapshot, list[UIElement]]:
-        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        latest = self.tracker.latest
+        stale = latest is None or latest.generation != self.tracker.generation
+        snap = self.observe(mode="full")[0] if (refresh or stale) else latest
+        assert snap is not None
         return snap, resolve_locator(snap, locator)
 
     def tap_locator(self, locator: str, *, refresh: bool = True) -> ActionResult:
         """Resolve an ego-lite semantic locator and tap the matched element."""
-        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        latest = self.tracker.latest
+        stale = latest is None or latest.generation != self.tracker.generation
+        refreshed = bool(refresh or stale)
+        snap = self.observe(mode="full")[0] if refreshed else latest
+        assert snap is not None
         el = resolve_unique_locator(snap, locator)
-        res = self.tap(el.ref, snap.snapshot_id)
+        if refreshed:
+            try:
+                res = self.tap(el.ref, snap.snapshot_id, verify=False)  # type: ignore[call-arg]
+            except TypeError:
+                res = self.tap(el.ref, snap.snapshot_id)
+        else:
+            res = self.tap(el.ref, snap.snapshot_id)
         res.detail["locator"] = locator
         return res
 
@@ -153,19 +166,30 @@ class _BaseAdapter:
         refresh: bool = True,
     ) -> ActionResult:
         """Resolve a semantic locator and long-press the matched element."""
-        snap = self.observe(mode="compact")[0] if (refresh or self.tracker.latest is None) else self.tracker.latest
+        latest = self.tracker.latest
+        stale = latest is None or latest.generation != self.tracker.generation
+        snap = self.observe(mode="full")[0] if (refresh or stale) else latest
+        assert snap is not None
         el = resolve_unique_locator(snap, locator)
         res = self.long_press(el.ref, snap.snapshot_id, duration_ms=duration_ms)
         res.detail["locator"] = locator
         return res
 
-    def tap_rel(self, rx: float, ry: float, snapshot_id: str | None = None) -> ActionResult:
+    def tap_rel(
+        self,
+        rx: float,
+        ry: float,
+        snapshot_id: str | None = None,
+        *,
+        verify: bool | None = None,
+    ) -> ActionResult:
         """Tap normalized screen coordinates (0.0..1.0) scaled to current device resolution."""
         fx, fy = float(rx), float(ry)
         if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
             raise InvalidArgsError(f"Normalized coordinates must be in [0.0, 1.0], got ({fx}, {fy})")
-        if snapshot_id is None:
-            snap, _ = self.observe(mode="compact")
+        refreshed = snapshot_id is None
+        if refreshed:
+            snap, _ = self.observe(mode="full")
             sid = snap.snapshot_id
         else:
             sid = snapshot_id
@@ -177,7 +201,14 @@ class _BaseAdapter:
             raise InvalidArgsError(f"Cannot resolve relative coords without valid screen_size ({sw}x{sh})")
         px = min(sw - 1, max(0, int(round(sw * fx))))
         py = min(sh - 1, max(0, int(round(sh * fy))))
-        res = self.tap_xy(px, py, sid)
+        eff_verify = False if (verify is None and refreshed) else verify
+        if eff_verify is not None:
+            try:
+                res = self.tap_xy(px, py, sid, verify=eff_verify)  # type: ignore[call-arg]
+            except TypeError:
+                res = self.tap_xy(px, py, sid)
+        else:
+            res = self.tap_xy(px, py, sid)
         res.detail["rel"] = [round(fx, 4), round(fy, 4)]
         return res
 
@@ -232,7 +263,7 @@ class _BaseAdapter:
         deadline = time.monotonic() + max(0.1, float(timeout_s))
         last_snap: UISnapshot | None = None
         while True:
-            snap, _ = self.observe(mode="compact")
+            snap, _ = self.observe(mode="full")
             last_snap = snap
             if app and not any((text, role, resource_id)):
                 matched = snap.foreground_app == app
@@ -274,7 +305,7 @@ class _BaseAdapter:
         quality: int = 85,
     ) -> tuple[UISnapshot, bytes, list[dict[str, object]]]:
         """Capture synchronized snapshot + Set-of-Mark annotated screenshot."""
-        snap, _ = self.observe(mode="compact")
+        snap, _ = self.observe(mode="full")
         raw_png = self.screenshot()
         som_bytes, marks = render_som_overlay(
             raw_png,
@@ -317,6 +348,9 @@ class AndroidAdapter(_BaseAdapter):
         self._drv: Any = None
         self.lock_dir = lock_dir
         self.verify_before_tap = bool(verify_before_tap)
+        self._cached_screen_size: tuple[int, int] | None = None
+        self._prefer_native_set_text: bool = False
+        self._last_observe_mono: float = 0.0
         if tracker is not None:
             if (
                 tracker.platform.strip().lower() != self.platform
@@ -339,6 +373,9 @@ class AndroidAdapter(_BaseAdapter):
             self._drv = self._backend_factory(self.device_id, self.command_timeout)
         else:
             self._drv.reconnect()
+            self._cached_screen_size = None
+            self._prefer_native_set_text = False
+            self._last_observe_mono = 0.0
             self.tracker.bump_generation("reconnect")
 
     def health_check(self) -> dict[str, Any]:
@@ -374,12 +411,14 @@ class AndroidAdapter(_BaseAdapter):
         if drv is None or not package:
             return
         learning = load_app_learning(package)
+        self._prefer_native_set_text = False
         if learning is None:
             return
         if learning.prefer_adb_input and hasattr(drv, "_prefer_adb_input"):
             drv._prefer_adb_input = True
         if learning.prefer_adb_screenshot and hasattr(drv, "_prefer_adb_screenshot"):
             drv._prefer_adb_screenshot = True
+        self._prefer_native_set_text = bool(getattr(learning, "prefer_native_set_text", False))
 
     def observe(
         self,
@@ -388,15 +427,22 @@ class AndroidAdapter(_BaseAdapter):
         interactive_only: bool = False,
     ) -> tuple[UISnapshot, str]:
         drv = self._require_driver()
-        info = drv.info()
-        w = int(info.get("displayWidth") or 1080)
-        h = int(info.get("displayHeight") or 2400)
+        fg = self.get_foreground_app()
+        if self._cached_screen_size is not None and self._cached_screen_size != (0, 0) and fg:
+            w, h = self._cached_screen_size
+        else:
+            info = drv.info()
+            w = int(info.get("displayWidth") or 1080)
+            h = int(info.get("displayHeight") or 2400)
+            if w > 0 and h > 0:
+                self._cached_screen_size = (w, h)
+            if not fg:
+                fg = str(info.get("currentPackageName") or "")
         orientation = "landscape" if w > h else "portrait"
-        fg = str(info.get("currentPackageName") or "") or self.get_foreground_app()
         self._apply_app_learning(fg)
         xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
-        return self.tracker.capture(
+        snap, rendered = self.tracker.capture(
             xml,
             foreground_app=fg,
             orientation=orientation,
@@ -405,6 +451,28 @@ class AndroidAdapter(_BaseAdapter):
             mode=mode,
             interactive_only=interactive_only,
         )
+        self._last_observe_mono = time.monotonic()
+        return snap, rendered
+
+    def dump_xml(self, *, compressed: bool = True) -> str:
+        drv = self._require_driver()
+        try:
+            return str(drv.dump_hierarchy(compressed=compressed, wait_idle_timeout=0.0))
+        except TypeError:
+            return str(drv.dump_hierarchy(compressed=compressed))
+
+    def reset_toast(self) -> None:
+        drv = self._require_driver()
+        fn = getattr(drv, "reset_toast", None)
+        if callable(fn):
+            fn()
+
+    def get_toast(self, *, timeout_s: float = 0.2, reset: bool = False) -> str:
+        drv = self._require_driver()
+        fn = getattr(drv, "get_toast", None)
+        if callable(fn):
+            return str(fn(timeout=timeout_s, reset=reset) or "")
+        return ""
 
     def screenshot(self) -> bytes:
         return bytes(self._require_driver().screenshot_bytes())
@@ -478,7 +546,7 @@ class AndroidAdapter(_BaseAdapter):
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return ActionResult(ok=True, state="SUCCESS", action=action, ms=ms, detail=detail)
 
-    def tap(self, ref: str, snapshot_id: str) -> ActionResult:
+    def tap(self, ref: str, snapshot_id: str, *, verify: bool | None = None) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -489,7 +557,8 @@ class AndroidAdapter(_BaseAdapter):
         if ref not in snap.by_ref:
             raise ElementNotFoundError(f"Element ref {ref!r} not found in snapshot {snapshot_id!r}")
         cx, cy = snap.by_ref[ref].center
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, ref=ref)
         return self._run_mutating(
             "tap",
@@ -497,7 +566,14 @@ class AndroidAdapter(_BaseAdapter):
             {"ref": ref, "x": cx, "y": cy, "snapshot_id": snapshot_id},
         )
 
-    def long_press(self, ref: str, snapshot_id: str, duration_ms: int = 800) -> ActionResult:
+    def long_press(
+        self,
+        ref: str,
+        snapshot_id: str,
+        duration_ms: int = 800,
+        *,
+        verify: bool | None = None,
+    ) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -508,7 +584,8 @@ class AndroidAdapter(_BaseAdapter):
         if ref not in snap.by_ref:
             raise ElementNotFoundError(f"Element ref {ref!r} not found in snapshot {snapshot_id!r}")
         cx, cy = snap.by_ref[ref].center
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, ref=ref)
         return self._run_mutating(
             "long_press",
@@ -516,7 +593,7 @@ class AndroidAdapter(_BaseAdapter):
             {"ref": ref, "x": cx, "y": cy, "duration_ms": duration_ms, "snapshot_id": snapshot_id},
         )
 
-    def tap_xy(self, x: int, y: int, snapshot_id: str) -> ActionResult:
+    def tap_xy(self, x: int, y: int, snapshot_id: str, *, verify: bool | None = None) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -525,12 +602,29 @@ class AndroidAdapter(_BaseAdapter):
             expected_lease_epoch=epoch,
         )
         px, py = int(x), int(y)
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, point=(px, py))
         return self._run_mutating(
             "tap_xy",
             lambda: self._require_driver().tap_xy(px, py),
             {"x": px, "y": py, "snapshot_id": snapshot_id},
+        )
+
+    def swipe_xy(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 300,
+    ) -> ActionResult:
+        drv = self._require_driver()
+        ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+        return self._run_mutating(
+            "swipe_xy",
+            lambda: drv.swipe(ix1, iy1, ix2, iy2, duration=max(0.05, duration_ms / 1000.0)),
+            {"from": [ix1, iy1], "to": [ix2, iy2]},
         )
 
     def swipe(
@@ -542,10 +636,14 @@ class AndroidAdapter(_BaseAdapter):
         drv = self._require_driver()
         if self.tracker.latest and self.tracker.latest.screen_size != (0, 0):
             w, h = self.tracker.latest.screen_size
+        elif self._cached_screen_size is not None and self._cached_screen_size != (0, 0):
+            w, h = self._cached_screen_size
         else:
             info = drv.info()
             w = int(info.get("displayWidth") or 1080)
             h = int(info.get("displayHeight") or 2400)
+            if w > 0 and h > 0:
+                self._cached_screen_size = (w, h)
         x1, y1, x2, y2 = _swipe_coords(w, h, direction, distance)
         return self._run_mutating(
             "swipe",
@@ -553,16 +651,35 @@ class AndroidAdapter(_BaseAdapter):
             {"direction": direction, "from": [x1, y1], "to": [x2, y2]},
         )
 
-    def type_text(self, text: str, clear: bool = False) -> ActionResult:
+    def type_text(
+        self,
+        text: str,
+        clear: bool = False,
+        *,
+        prefer_native_set_text: bool | None = None,
+    ) -> ActionResult:
         drv = self._require_driver()
         # If the latest snapshot had 0 elements (accessibility-shielded app), go straight to clipboard tier
         empty_tree = bool(self.tracker.latest is not None and not self.tracker.latest.elements)
+        use_native = (
+            self._prefer_native_set_text
+            if prefer_native_set_text is None
+            else bool(prefer_native_set_text)
+        )
 
         def _do_type() -> None:
             try:
-                drv.type_text(text, clear=clear, prefer_clipboard=empty_tree)
+                drv.type_text(
+                    text,
+                    clear=clear,
+                    prefer_clipboard=empty_tree,
+                    prefer_native_set_text=use_native,
+                )
             except TypeError:
-                drv.type_text(text, clear=clear)
+                try:
+                    drv.type_text(text, clear=clear, prefer_clipboard=empty_tree)
+                except TypeError:
+                    drv.type_text(text, clear=clear)
 
         return self._run_mutating(
             "type_text",
@@ -645,6 +762,9 @@ class AndroidAdapter(_BaseAdapter):
         if self._drv is not None:
             self._drv.close()
             self._drv = None
+        self._cached_screen_size = None
+        self._prefer_native_set_text = False
+        self._last_observe_mono = 0.0
 
 
 class IosAdapter(_BaseAdapter):
@@ -853,7 +973,7 @@ class IosAdapter(_BaseAdapter):
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return ActionResult(ok=True, state="SUCCESS", action=action, ms=ms, detail=detail)
 
-    def tap(self, ref: str, snapshot_id: str) -> ActionResult:
+    def tap(self, ref: str, snapshot_id: str, *, verify: bool | None = None) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -865,7 +985,8 @@ class IosAdapter(_BaseAdapter):
             raise ElementNotFoundError(f"Element ref {ref!r} not found in snapshot {snapshot_id!r}")
         cx, cy = snap.by_ref[ref].center
         self._ensure_connected()
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, ref=ref)
         return self._run_mutating(
             "tap",
@@ -873,7 +994,14 @@ class IosAdapter(_BaseAdapter):
             {"ref": ref, "x": cx, "y": cy, "snapshot_id": snapshot_id},
         )
 
-    def long_press(self, ref: str, snapshot_id: str, duration_ms: int = 800) -> ActionResult:
+    def long_press(
+        self,
+        ref: str,
+        snapshot_id: str,
+        duration_ms: int = 800,
+        *,
+        verify: bool | None = None,
+    ) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -885,7 +1013,8 @@ class IosAdapter(_BaseAdapter):
             raise ElementNotFoundError(f"Element ref {ref!r} not found in snapshot {snapshot_id!r}")
         cx, cy = snap.by_ref[ref].center
         self._ensure_connected()
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, ref=ref)
         return self._run_mutating(
             "long_press",
@@ -893,7 +1022,7 @@ class IosAdapter(_BaseAdapter):
             {"ref": ref, "x": cx, "y": cy, "duration_ms": duration_ms, "snapshot_id": snapshot_id},
         )
 
-    def tap_xy(self, x: int, y: int, snapshot_id: str) -> ActionResult:
+    def tap_xy(self, x: int, y: int, snapshot_id: str, *, verify: bool | None = None) -> ActionResult:
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap = self.tracker.validate_snapshot(
             snapshot_id,
@@ -903,12 +1032,29 @@ class IosAdapter(_BaseAdapter):
         )
         px, py = int(x), int(y)
         self._ensure_connected()
-        if self.verify_before_tap:
+        do_verify = self.verify_before_tap if verify is None else bool(verify)
+        if do_verify:
             self._verify_live_before_tap(snap, point=(px, py))
         return self._run_mutating(
             "tap_xy",
             lambda: self._wda.tap(px, py),
             {"x": px, "y": py, "snapshot_id": snapshot_id},
+        )
+
+    def swipe_xy(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 300,
+    ) -> ActionResult:
+        self._ensure_connected()
+        ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+        return self._run_mutating(
+            "swipe_xy",
+            lambda: self._wda.swipe(ix1, iy1, ix2, iy2, duration_ms=duration_ms),
+            {"from": [ix1, iy1], "to": [ix2, iy2]},
         )
 
     def swipe(

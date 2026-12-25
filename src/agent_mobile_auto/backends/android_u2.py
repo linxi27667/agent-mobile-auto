@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import subprocess
 from typing import Any
 
 from agent_mobile_auto.backends.scrcpy_control import ScrcpyControlChannel
-from agent_mobile_auto.paths import resolve_adb_exe
+from agent_mobile_auto.paths import ensure_adbutils_adb_path, resolve_adb_exe
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -41,6 +42,7 @@ class AndroidU2Backend:
 
         self.serial = serial.strip()
         self.command_timeout = float(command_timeout)
+        ensure_adbutils_adb_path()
         self.device: Any = u2.connect(self.serial)
         self.device.settings["wait_timeout"] = self.command_timeout
         self.last_configurator_status: str | None = None
@@ -51,6 +53,9 @@ class AndroidU2Backend:
         self._cached_screen_size: tuple[int, int] | None = None
         self._scrcpy: ScrcpyControlChannel | None = ScrcpyControlChannel(self.serial)
         self._scrcpy_failed: bool = False
+        self._prefer_scrcpy_input: bool = (
+            os.environ.get("AGENT_MOBILE_PREFER_SCRCPY_INPUT", "").strip().lower() in {"1", "true", "yes"}
+        )
 
     def shell(self, cmdargs: str | list[str], timeout: float | None = None) -> str:
         eff_timeout = self.command_timeout if timeout is None else float(timeout)
@@ -173,6 +178,8 @@ class AndroidU2Backend:
 
     def tap_xy(self, x: int, y: int) -> None:
         ix, iy = int(x), int(y)
+        if self._prefer_scrcpy_input and self._try_scrcpy_tap(ix, iy):
+            return
         if self._prefer_adb_input:
             if self._try_scrcpy_tap(ix, iy):
                 return
@@ -202,6 +209,8 @@ class AndroidU2Backend:
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.3) -> None:
         ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
         ms = max(50, int(float(duration) * 1000))
+        if self._prefer_scrcpy_input and self._try_scrcpy_swipe(ix1, iy1, ix2, iy2, float(duration)):
+            return
         if self._prefer_adb_input:
             if self._try_scrcpy_swipe(ix1, iy1, ix2, iy2, float(duration)):
                 return
@@ -228,6 +237,42 @@ class AndroidU2Backend:
         if restored != orig_ime:
             raise RuntimeError(f"Failed to restore IME: expected {orig_ime!r}, got {restored!r}")
 
+    def _type_via_focused_or_clipboard(
+        self,
+        text: str,
+        clear: bool,
+        *,
+        prefer_clipboard: bool,
+    ) -> tuple[bool, Exception | None]:
+        # Native UiAutomation focused set_text (skipped when clipboard fast path is preferred)
+        if not prefer_clipboard and not self._prefer_adb_input:
+            try:
+                focused = self.device(focused=True)
+                if focused.exists:
+                    if clear:
+                        try:
+                            focused.clear_text()
+                        except Exception:
+                            pass
+                    focused.set_text(text)
+                    return True, None
+            except Exception:
+                pass
+
+        # Clipboard + KEYCODE_PASTE (279) — does not switch system IME
+        set_clip = getattr(self.device, "set_clipboard", None)
+        if callable(set_clip):
+            try:
+                set_clip(text, "agent-mobile-auto")
+                if clear:
+                    self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
+                    self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
+                self._adb_shell(["input", "keyevent", "279"])
+                return True, None
+            except Exception as clip_exc:
+                return False, clip_exc
+        return False, None
+
     def type_text(
         self,
         text: str,
@@ -235,21 +280,37 @@ class AndroidU2Backend:
         *,
         allow_ime_install: bool = False,
         prefer_clipboard: bool = False,
+        prefer_native_set_text: bool = False,
     ) -> None:
         """Type Unicode/CJK text safely via 3-tier fallback while preserving user's IME.
+
+        When ``prefer_native_set_text=True``, skips IME queries/switching and goes straight
+        to UiAutomation ``focused.set_text`` with clipboard paste fallback.
 
         Tier 1: Installed AdbKeyboard IME (if already present).
         Tier 2: Native UiAutomation focused.set_text (avoids OEM APK install blockers).
         Tier 3: Device clipboard + KEYCODE_PASTE (279) — works even in apps that hide
                 their accessibility tree (e.g. WeChat, Flutter, Canvas/Games).
         """
+        if prefer_native_set_text:
+            ok, clip_exc = self._type_via_focused_or_clipboard(
+                text, clear, prefer_clipboard=prefer_clipboard
+            )
+            if ok:
+                return
+            if not allow_ime_install:
+                detail = f": {clip_exc}" if clip_exc is not None else ""
+                raise RuntimeError(
+                    f"Unicode input failed (no focused node and clipboard paste failed{detail})"
+                ) from clip_exc
+
         if self._cached_ime_installed is None:
             try:
                 self._cached_ime_installed = bool(self.device.is_input_ime_installed())
             except Exception:
                 self._cached_ime_installed = False
 
-        if self._cached_ime_installed:
+        if not prefer_native_set_text and self._cached_ime_installed:
             orig_ime = self.get_default_ime()
             primary_exc: BaseException | None = None
             try:
@@ -265,38 +326,22 @@ class AndroidU2Backend:
                     if primary_exc is None:
                         raise
 
-        # Tier 2: native UiAutomation focused set_text (skipped when clipboard fast path is preferred)
-        if not prefer_clipboard and not self._prefer_adb_input:
-            try:
-                focused = self.device(focused=True)
-                if focused.exists:
-                    if clear:
-                        try:
-                            focused.clear_text()
-                        except Exception:
-                            pass
-                    focused.set_text(text)
-                    return
-            except Exception:
-                pass
-
-        # Tier 3: clipboard + KEYCODE_PASTE (279) — does not switch system IME
-        try:
-            self.device.set_clipboard(text, "agent-mobile-auto")
-            if clear:
-                self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
-                self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
-            self._adb_shell(["input", "keyevent", "279"])
-            return
-        except Exception as clip_exc:
+        if not prefer_native_set_text:
+            ok, clip_exc = self._type_via_focused_or_clipboard(
+                text, clear, prefer_clipboard=prefer_clipboard
+            )
+            if ok:
+                return
             if not allow_ime_install:
+                detail = f": {clip_exc}" if clip_exc is not None else ""
                 raise RuntimeError(
-                    f"Unicode input failed (no focused node and clipboard paste failed: {clip_exc})"
+                    f"Unicode input failed (no focused node and clipboard paste failed{detail})"
                 ) from clip_exc
 
         orig_ime = self.get_default_ime()
         primary_exc_2: BaseException | None = None
         try:
+            self._cached_ime_installed = None
             self.device.send_keys(text, clear=clear)
         except BaseException as exc:
             primary_exc_2 = exc
@@ -307,6 +352,41 @@ class AndroidU2Backend:
             except Exception:
                 if primary_exc_2 is None:
                     raise
+
+    def reset_toast(self) -> None:
+        toast_obj = getattr(self.device, "toast", None)
+        reset_fn = getattr(toast_obj, "reset", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
+
+    def get_toast(self, timeout: float = 0.2, reset: bool = False) -> str:
+        toast_obj = getattr(self.device, "toast", None)
+        get_fn = getattr(toast_obj, "get_message", None)
+        msg = ""
+        if callable(get_fn):
+            try:
+                raw = get_fn(wait_timeout=timeout, default="")
+                msg = str(raw or "")
+            except Exception:
+                msg = ""
+        if reset:
+            self.reset_toast()
+        return msg
+
+    def ensure_default_ime(self) -> str:
+        cur = self.get_default_ime()
+        if "AdbKeyboard" in cur or "com.github.uiautomator" in cur:
+            set_ime = getattr(self.device, "set_input_ime", None)
+            if callable(set_ime):
+                try:
+                    set_ime(False)
+                except Exception:
+                    pass
+            cur = self.get_default_ime()
+        return cur
 
     def press_key(self, key: str) -> None:
         norm = key.strip().lower()
@@ -392,12 +472,15 @@ class AndroidU2Backend:
         import uiautomator2 as u2
 
         self.close()
+        ensure_adbutils_adb_path()
         self.device = u2.connect(self.serial)
         self.device.settings["wait_timeout"] = self.command_timeout
         self._configured_wait_idle_ms = None
         self._cached_ime_installed = None
         self._prefer_adb_input = False
         self._prefer_adb_screenshot = False
+        self._cached_screen_size = None
+        self._scrcpy_failed = False
 
     def health_check(self) -> dict[str, Any]:
         info = self.info()

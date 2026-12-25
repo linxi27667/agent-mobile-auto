@@ -18,7 +18,14 @@ from agent_mobile_auto.engine import (
     make_adapter,
     save_tracker,
 )
-from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError, UnsupportedActionError
+from agent_mobile_auto.errors import (
+    ErrorCode,
+    InvalidArgsError,
+    LeaseError,
+    MobileAutoError,
+    UnsupportedActionError,
+)
+from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -37,6 +44,7 @@ from agent_mobile_auto.logcat_audit import audit_logcat, audit_logcat_file
 from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
+from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -117,7 +125,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_screenshot",
-        "description": "Capture raw or Set-of-Mark (SoM) annotated screenshot and return image content directly to VLM.",
+        "description": "Capture raw or Set-of-Mark (SoM) annotated screenshot and return image content directly to VLM (recommend max_width=900, format='WEBP' for speed/tokens).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -128,7 +136,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Overlay numbered [eXX] Set-of-Mark bounding boxes",
                 },
                 "interactive_only": {"type": "boolean", "default": True},
-                "max_width": {"type": "integer", "description": "Optional resize width (e.g. 720) to save vision tokens"},
+                "max_width": {"type": "integer", "description": "Optional resize width (e.g. 720 or 900) to save vision tokens"},
                 "format": {"type": "string", "enum": ["PNG", "JPEG", "WEBP"], "default": "PNG"},
             },
             "required": ["platform", "device"],
@@ -149,6 +157,7 @@ TOOLS: list[dict[str, Any]] = [
                 "rx": {"type": "number", "description": "Normalized X coordinate in [0.0, 1.0]"},
                 "ry": {"type": "number", "description": "Normalized Y coordinate in [0.0, 1.0]"},
                 "verify_frame_change": {"type": "boolean", "default": False},
+                "verify_before_tap": {"type": "boolean"},
             },
             "required": ["platform", "device"],
         },
@@ -169,7 +178,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_swipe",
-        "description": "Swipe screen in direction up/down/left/right.",
+        "description": "Swipe screen in direction up/down/left/right or between pixel coordinates (x1,y1)->(x2,y2).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -177,8 +186,12 @@ TOOLS: list[dict[str, Any]] = [
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                 "distance": {"type": "number", "default": 0.5},
                 "duration_ms": {"type": "integer", "default": 300},
+                "x1": {"type": "integer"},
+                "y1": {"type": "integer"},
+                "x2": {"type": "integer"},
+                "y2": {"type": "integer"},
             },
-            "required": ["platform", "device", "direction"],
+            "required": ["platform", "device"],
         },
     },
     {
@@ -236,7 +249,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mobile_batch",
-        "description": "Execute a multi-step action sequence in one live session and lease (supports semantic locators, '@latest:e01', tap_rel, and verify_frame_change).",
+        "description": "Execute a multi-step action sequence in one live session and lease. Set receipt=true for compact status and timing only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -247,6 +260,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Ordered list of step objects, each with an 'action' key",
                 },
                 "stop_on_error": {"type": "boolean", "default": True},
+                "receipt": {"type": "boolean", "default": False},
             },
             "required": ["platform", "device", "steps"],
         },
@@ -341,6 +355,37 @@ TOOLS: list[dict[str, Any]] = [
                 "clear": {"type": "boolean", "default": False, "description": "Clear logcat buffer after live capture"},
                 "allow_strict_mode": {"type": "boolean", "default": False},
             },
+        },
+    },
+    {
+        "name": "mobile_files",
+        "description": "Explicitly targeted Android ADB file primitives (push, pull, ls, rm). push/rm acquire DeviceLease; rm requires yes=true and rejects protected paths/directories.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["push", "pull", "ls", "rm"]},
+                "device": {"type": "string", "description": "Explicit Android ADB serial"},
+                "local_path": {"type": "string"},
+                "remote_path": {"type": "string"},
+                "remote_dir": {"type": "string"},
+                "media_scan": {"type": "boolean", "default": False},
+                "yes": {"type": "boolean", "default": False},
+            },
+            "required": ["action", "device"],
+        },
+    },
+    {
+        "name": "mobile_call",
+        "description": "Android telephony control (state, dial, hangup, dtmf) with explicit ADB serial and DeviceLease on mutating actions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["state", "dial", "hangup", "dtmf"]},
+                "device": {"type": "string", "description": "Explicit Android ADB serial"},
+                "number": {"type": "string", "description": "Destination phone number (for action='dial')"},
+                "digit": {"type": "string", "description": "DTMF digit 0-9, *, # (for action='dtmf')"},
+            },
+            "required": ["action", "device"],
         },
     },
 ]
@@ -472,6 +517,62 @@ class MobileMcpServer:
             res = evaluate_ui_assertions(snap, assertions)
             return self._text_block(Envelope.success(name, res))
 
+        if name == "mobile_files":
+            act = str(args.get("action") or "").strip().lower()
+            dev = str(args.get("device") or "").strip()
+            if not dev:
+                raise InvalidArgsError("mobile_files requires explicit 'device' (Android ADB serial)")
+            if act == "ls":
+                res = adb_files_ls(dev, str(args.get("remote_dir") or args.get("remote_path") or ""))
+                return self._text_block(Envelope.success(name, res))
+            if act == "pull":
+                res = adb_files_pull(dev, str(args.get("remote_path") or ""), str(args.get("local_path") or ""))
+                return self._text_block(Envelope.success(name, res))
+            if act in {"push", "rm"}:
+                lease = ensure_write_allowed("android", dev, task=f"mcp:files.{act}", lock_dir=self.lock_dir)
+                try:
+                    if act == "push":
+                        res = adb_files_push(
+                            dev,
+                            str(args.get("local_path") or ""),
+                            str(args.get("remote_path") or ""),
+                            media_scan=bool(args.get("media_scan", False)),
+                        )
+                    else:
+                        res = adb_files_rm(
+                            dev,
+                            str(args.get("remote_path") or ""),
+                            yes=bool(args.get("yes", False)),
+                        )
+                finally:
+                    lease.release()
+                return self._text_block(Envelope.success(name, res))
+            raise InvalidArgsError(f"Unsupported mobile_files action {act!r}")
+
+        if name == "mobile_call":
+            act = str(args.get("action") or "").strip().lower()
+            dev = str(args.get("device") or "").strip()
+            if not dev:
+                raise InvalidArgsError("mobile_call requires explicit 'device' (Android ADB serial)")
+            if act == "state":
+                res = get_call_state(dev)
+            elif act == "dial":
+                res = dial_number(dev, str(args.get("number") or ""), lock_dir=self.lock_dir)
+            elif act == "hangup":
+                res = hangup_call(dev, lock_dir=self.lock_dir)
+            elif act == "dtmf":
+                res = send_dtmf(dev, str(args.get("digit") or ""), lock_dir=self.lock_dir)
+            else:
+                raise InvalidArgsError(f"Unsupported mobile_call action {act!r}")
+            if res.get("state") == "BLOCKED":
+                code = (
+                    ErrorCode.MANUAL_TAKEOVER
+                    if res.get("code") == str(ErrorCode.MANUAL_TAKEOVER)
+                    else ErrorCode.LEASE_BUSY
+                )
+                raise LeaseError(str(res.get("error") or "device_lease_unavailable"), code=code)
+            return self._text_block(Envelope.success(name, res))
+
         if name == "mobile_audit_logcat":
             pkg = str(args["package"]).strip() if args.get("package") else None
             fail_strict = not bool(args.get("allow_strict_mode", False))
@@ -537,13 +638,16 @@ class MobileMcpServer:
                     refresh=bool(args.get("refresh", True)),
                 )
             else:
-                snap, matches = adapter.find(
+                if bool(args.get("refresh", True)) or adapter.tracker.latest is None:
+                    snap, _ = adapter.observe(mode="full")
+                else:
+                    snap = adapter.tracker.latest
+                matches = snap.find(
                     text=args.get("text"),
                     exact=bool(args.get("exact", False)),
                     role=args.get("role"),
                     resource_id=args.get("resource_id"),
                     interactive_only=bool(args.get("interactive_only", False)),
-                    refresh=bool(args.get("refresh", True)),
                 )
             save_tracker(state_path, adapter.tracker)
             return self._text_block(
@@ -629,21 +733,28 @@ class MobileMcpServer:
         try:
             if name == "mobile_tap":
                 before_png = adapter.screenshot() if bool(args.get("verify_frame_change", False)) else None
-                if args.get("locator"):
-                    res = adapter.tap_locator(str(args["locator"]), refresh=True)
-                elif args.get("ref") and is_semantic_locator(str(args["ref"])):
-                    res = adapter.tap_locator(str(args["ref"]), refresh=True)
-                elif args.get("ref"):
-                    snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
-                    res = adapter.tap(ref_id, snap_id)
-                elif args.get("rx") is not None and args.get("ry") is not None:
-                    res = adapter.tap_rel(float(args["rx"]), float(args["ry"]), args.get("snapshot_id"))
-                elif args.get("x") is not None and args.get("y") is not None and args.get("snapshot_id"):
-                    res = adapter.tap_xy(int(args["x"]), int(args["y"]), str(args["snapshot_id"]))
-                else:
-                    raise InvalidArgsError(
-                        "mobile_tap requires 'locator', 'ref', ('rx','ry'), or ('x', 'y', 'snapshot_id')"
-                    )
+                verify_opt = bool(args["verify_before_tap"]) if "verify_before_tap" in args else None
+                orig_v = adapter.verify_before_tap
+                if verify_opt is not None:
+                    adapter.verify_before_tap = verify_opt
+                try:
+                    if args.get("locator"):
+                        res = adapter.tap_locator(str(args["locator"]), refresh=True)
+                    elif args.get("ref") and is_semantic_locator(str(args["ref"])):
+                        res = adapter.tap_locator(str(args["ref"]), refresh=True)
+                    elif args.get("ref"):
+                        snap_id, ref_id = parse_scoped_ref(str(args["ref"]), args.get("snapshot_id"))
+                        res = adapter.tap(ref_id, snap_id)
+                    elif args.get("rx") is not None and args.get("ry") is not None:
+                        res = adapter.tap_rel(float(args["rx"]), float(args["ry"]), args.get("snapshot_id"))
+                    elif args.get("x") is not None and args.get("y") is not None and args.get("snapshot_id"):
+                        res = adapter.tap_xy(int(args["x"]), int(args["y"]), str(args["snapshot_id"]))
+                    else:
+                        raise InvalidArgsError(
+                            "mobile_tap requires 'locator', 'ref', ('rx','ry'), or ('x', 'y', 'snapshot_id')"
+                        )
+                finally:
+                    adapter.verify_before_tap = orig_v
                 if before_png is not None:
                     res.detail["frame_diff"] = adapter.verify_frame_change(before_png)
                 data = res.to_dict()
@@ -655,11 +766,22 @@ class MobileMcpServer:
                     snap_id, ref_id = parse_scoped_ref(raw_ref, args.get("snapshot_id"))
                     data = adapter.long_press(ref_id, snap_id, duration_ms=int(args.get("duration_ms", 800))).to_dict()
             elif name == "mobile_swipe":
-                data = adapter.swipe(
-                    args["direction"],
-                    distance=float(args.get("distance", 0.5)),
-                    duration_ms=int(args.get("duration_ms", 300)),
-                ).to_dict()
+                if all(args.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+                    data = adapter.swipe_xy(
+                        int(args["x1"]),
+                        int(args["y1"]),
+                        int(args["x2"]),
+                        int(args["y2"]),
+                        duration_ms=int(args.get("duration_ms", 300)),
+                    ).to_dict()
+                elif args.get("direction"):
+                    data = adapter.swipe(
+                        args["direction"],
+                        distance=float(args.get("distance", 0.5)),
+                        duration_ms=int(args.get("duration_ms", 300)),
+                    ).to_dict()
+                else:
+                    raise InvalidArgsError("mobile_swipe requires 'direction' or ('x1', 'y1', 'x2', 'y2')")
             elif name == "mobile_type":
                 data = adapter.type_text(str(args["text"]), clear=bool(args.get("clear", False))).to_dict()
             elif name == "mobile_press_key":
@@ -673,7 +795,12 @@ class MobileMcpServer:
             elif name == "mobile_open_url":
                 data = adapter.open_url(str(args["url"]), app_id=args.get("app")).to_dict()
             elif name == "mobile_batch":
-                data = execute_batch(adapter, args["steps"], stop_on_error=bool(args.get("stop_on_error", True)))
+                data = execute_batch(
+                    adapter,
+                    args["steps"],
+                    stop_on_error=bool(args.get("stop_on_error", True)),
+                    receipt=bool(args.get("receipt", False)),
+                )
             elif name == "mobile_exec":
                 data = run_code(adapter, str(args["code"]))
             else:

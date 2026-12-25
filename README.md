@@ -38,7 +38,8 @@
 | **归一化坐标 + 画面感知哈希 Diff + Deep-Link** | 支持 `--rx / --ry`（`0.0–1.0`）跨分辨率通吃、Pillow 64-bit dHash 动作后验画面变化（`--verify-frame-change`），以及 `open-url` Deep-Link / Android Intent 直达内页 |
 | **零副作用热连接 Daemon + MCP 共享连接池（v0.3）** | 严格仅绑 `127.0.0.1` + Bearer Token + 空闲 15 分钟自动退出的本机常驻 Daemon，复用热设备连接与缓存消除 CLI 冷启动；MCP Server 内置同款 `SessionPool`；可选零录屏发热的 `scrcpy` 纯 Control Socket（`video=false audio=false`）实现 `<15ms` 触摸注入 |
 | **结构化 Diff + 确定性断言 + Logcat 审计 + Trace 编排（v0.4）** | `diff-snapshot` 按 `resource_id` / `role+text` / `ref` 稳定键计算增删改与 `changed`；`assert-ui` 支持 `text_exists` / `text_absent` / `id_exists` / `role_count_gte` / `bounds_within` / `package_equals` 6 类确定性断言；`logcat-audit` 解析 `threadtime`/`brief`/`raw` 并捕获 `FATAL EXCEPTION` / `ANR` / `SIGSEGV` / `SIGABRT` / `OutOfMemoryError` / `StrictMode`；`export-workflow` 将录制 Trace 编译为 `runner.py` 兼容 JSON 流水线或带断言检查点的确定性 Python 回放脚本 |
-| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`、`assert`）；内置零依赖 stdio MCP Server（20 个 `mobile_*` 工具） |
+| **统一 JSON Envelope + Batch + 原生 MCP** | 所有 CLI 输出统一结构化信封；`batch --stdin` 单会话多步流水线（支持语义定位器、`@latest:e01`、`tap_rel`、`swipe_xy`、`assert` 与 `--receipt` 紧凑回执）；内置零依赖 stdio MCP Server（22 个 `mobile_*` 工具） |
+| **现代 ADB 解析 + 文件原语 + 通话控制（v0.5）** | 自动扫描 `PATH` 与 `adbutils` 内置二进制并优选现代 `adb >= 1.0.41`（自动同步 `ADBUTILS_ADB_PATH`）；`wifi mdns --wait` 冷启动重试；显式目标化 `files push/pull/ls/rm`（`rm` 强校验 `--yes` 与危险路径）；`call dial/hangup/state/dtmf` 租约保护通话原语；`prefer_native_set_text`、屏幕尺寸缓存、防双重 dump 与 Daemon 写响应丢失 `NEEDS_REVIEW` 保护 |
 
 ---
 
@@ -84,10 +85,19 @@ uv sync --extra ios --extra dev
 ### CLI 常用命令
 
 ```bash
-# 0. Android 11+ WLAN 无线调试配对与 mDNS 发现（免插线、免手动配 adb PATH）
+# 0. Android 11+ WLAN 无线调试配对与 mDNS 发现（免插线、优选现代 adb >= 1.0.41）
 uv run agent-mobile wifi pair 192.168.1.50:37000 123456
-uv run agent-mobile wifi mdns
+uv run agent-mobile wifi mdns --wait 2.0
 uv run agent-mobile wifi connect 192.168.1.50:41000
+
+# 13. 显式目标化文件原语、通话控制与紧凑批处理回执（v0.5）
+uv run agent-mobile files ls --device <SERIAL> /sdcard/Download
+uv run agent-mobile files push --device <SERIAL> local.jpg /sdcard/Pictures/sample.jpg --media-scan
+uv run agent-mobile files pull --device <SERIAL> /sdcard/Download/report.txt ./report.txt
+uv run agent-mobile files rm --device <SERIAL> /sdcard/Download/old.txt --yes
+uv run agent-mobile call state --device <SERIAL>
+uv run agent-mobile call dial --device <SERIAL> --number +15550000000
+uv run agent-mobile batch --platform android --device <SERIAL> --file steps.json --receipt
 
 # 1. 发现已连接的 Android / iOS 设备
 uv run agent-mobile devices
@@ -188,15 +198,21 @@ echo '[
 }
 ```
 
-### 暴露的 MCP 工具（20 个）
+### 暴露的 MCP 工具（22 个）
 
 | 类别 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | 发现与体检 | `mobile_devices`, `mobile_doctor`, `mobile_learnings` | 列举设备、健康检查、能力矩阵与 App `learnings/` 知识库 |
 | 观察与视觉 | `mobile_observe`, `mobile_find`, `mobile_wait`, `mobile_screenshot`, `mobile_diff_snapshots` | L1/L2 快照、语义查找、轮询等待、原始/SoM 标注截图（直接返回 `image` content block）与结构化快照 Diff |
-| 交互动作 | `mobile_tap`, `mobile_long_press`, `mobile_swipe`, `mobile_type`, `mobile_press_key` | 支持语义定位器 / `@snap:ref` / 归一化坐标 `(rx, ry)` + 画面 dHash 核验、滑动、Unicode 三级输入、按键 |
+| 交互动作 | `mobile_tap`, `mobile_long_press`, `mobile_swipe`, `mobile_type`, `mobile_press_key` | 支持语义定位器 / `@snap:ref` / 归一化坐标 `(rx, ry)` + 画面 dHash 核验、方向或坐标级滑动、Unicode 三级输入、按键 |
 | 断言与诊断 | `mobile_assert_ui`, `mobile_audit_logcat` | 6 类确定性 UI 断言（离线快照或真机实时评估）与 Android Logcat 崩溃/ANR/OOM/StrictMode 审计 |
-| 应用与编排 | `mobile_app`, `mobile_open_url`, `mobile_lease`, `mobile_batch`, `mobile_exec` | 应用启停/列表、Deep-Link 直达、人工接管锁与隔离恢复、`batch` 流水线与 Code-First `exec` 运行器 |
+| 文件与通话 | `mobile_files`, `mobile_call` | 显式目标化 Android `push/pull/ls/rm`（写操作加租约，`rm` 强校验 `yes`）与通话 `state/dial/hangup/dtmf` |
+| 应用与编排 | `mobile_app`, `mobile_open_url`, `mobile_lease`, `mobile_batch`, `mobile_exec` | 应用启停/列表、Deep-Link 直达、人工接管锁与隔离恢复、`batch`（支持 `receipt=true`）与 Code-First `exec` 运行器 |
+
+### 进阶运维文档
+
+- [Windows 宿主机与 iOS 15–27+ WDA 免费签名运维指南](docs/ios-windows-wda-setup.md)
+- [Windows 常驻 ADB 与热连接 MCP 优化指南](docs/windows-persistent-adb-and-mcp.md)
 
 ### 给 AI Agent 的内置 Skill
 
