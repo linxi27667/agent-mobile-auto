@@ -452,6 +452,43 @@ def _run_single_batch_step(
             "matches": [m.to_dict(snap.snapshot_id) for m in matches],
         }
 
+    if action == "wait_stable":
+        res = adapter.wait_stable(
+            stable_ms=float(step.get("stable_ms", 600.0)),
+            min_stable_samples=int(step.get("min_stable_samples", 2)),
+            timeout_s=float(step.get("timeout_s", 10.0)),
+            interval_s=float(step.get("interval_s", 0.25)),
+            check_frame=bool(step.get("check_frame", False)),
+            frame_threshold=int(step.get("frame_threshold", 2)),
+            ignore_bounds_jitter_px=int(step.get("ignore_bounds_jitter_px", 0)),
+            expected_app=step.get("expected_app") or step.get("app"),
+            abort_on_crash=bool(step.get("abort_on_crash", False)),
+            crash_package=step.get("crash_package"),
+        )
+        return {"ok": True, **res.to_dict()}
+
+    if action == "wait_until":
+        res = adapter.wait_until(
+            assertions=step.get("assertions"),
+            text=step.get("text"),
+            exact=bool(step.get("exact", False)),
+            role=step.get("role"),
+            resource_id=step.get("resource_id"),
+            app=step.get("app"),
+            gone=bool(step.get("gone", False)),
+            settle_ms=float(step.get("settle_ms", step.get("stable_ms", 0.0))),
+            min_stable_samples=int(step.get("min_stable_samples", 2)),
+            timeout_s=float(step.get("timeout_s", 10.0)),
+            interval_s=float(step.get("interval_s", 0.25)),
+            check_frame=bool(step.get("check_frame", False)),
+            frame_threshold=int(step.get("frame_threshold", 2)),
+            ignore_bounds_jitter_px=int(step.get("ignore_bounds_jitter_px", 0)),
+            expected_app=step.get("expected_app"),
+            abort_on_crash=bool(step.get("abort_on_crash", False)),
+            crash_package=step.get("crash_package"),
+        )
+        return {"ok": True, **res.to_dict()}
+
     if action == "tap":
         if step.get("locator"):
             return adapter.tap_locator(

@@ -34,6 +34,7 @@ from agent_mobile_auto.snapshot import (
     verify_element_still_valid,
 )
 from agent_mobile_auto.som import ImageFormat, compare_frames, render_som_overlay
+from agent_mobile_auto.wait import StabilityResult, wait_stable, wait_until
 
 AndroidDriverMode = Literal["u2", "adb"]
 _EMPTY_HIERARCHY_XML = (
@@ -298,6 +299,88 @@ class _BaseAdapter:
                     f"foreground_app={last_snap.foreground_app!r}"
                 )
             time.sleep(max(0.05, float(interval_s)))
+
+    def wait_stable(
+        self,
+        *,
+        stable_ms: float = 600.0,
+        min_stable_samples: int = 2,
+        timeout_s: float = 10.0,
+        interval_s: float = 0.25,
+        check_frame: bool = False,
+        frame_threshold: int = 2,
+        ignore_bounds_jitter_px: int = 0,
+        expected_app: str | None = None,
+        guard: Any | None = None,
+        abort_on_crash: bool = False,
+        crash_package: str | None = None,
+        logcat_lines: int = 200,
+    ) -> StabilityResult:
+        """Wait until consecutive UI snapshots (and optional frame dHash) settle deterministically."""
+        return wait_stable(
+            self,
+            stable_ms=stable_ms,
+            min_stable_samples=min_stable_samples,
+            timeout_s=timeout_s,
+            interval_s=interval_s,
+            check_frame=check_frame,
+            frame_threshold=frame_threshold,
+            ignore_bounds_jitter_px=ignore_bounds_jitter_px,
+            expected_app=expected_app,
+            guard=guard,
+            abort_on_crash=abort_on_crash,
+            crash_package=crash_package,
+            logcat_lines=logcat_lines,
+        )
+
+    def wait_until(
+        self,
+        *,
+        predicate: Callable[[UISnapshot], bool] | None = None,
+        assertions: list[dict[str, Any]] | None = None,
+        text: str | None = None,
+        exact: bool = False,
+        role: str | None = None,
+        resource_id: str | None = None,
+        app: str | None = None,
+        gone: bool = False,
+        settle_ms: float = 0.0,
+        min_stable_samples: int = 2,
+        timeout_s: float = 10.0,
+        interval_s: float = 0.25,
+        check_frame: bool = False,
+        frame_threshold: int = 2,
+        ignore_bounds_jitter_px: int = 0,
+        expected_app: str | None = None,
+        guard: Any | None = None,
+        abort_on_crash: bool = False,
+        crash_package: str | None = None,
+        logcat_lines: int = 200,
+    ) -> StabilityResult:
+        """Wait until a predicate/assertion/selector matches and optionally settles."""
+        return wait_until(
+            self,
+            predicate=predicate,
+            assertions=assertions,
+            text=text,
+            exact=exact,
+            role=role,
+            resource_id=resource_id,
+            app=app,
+            gone=gone,
+            settle_ms=settle_ms,
+            min_stable_samples=min_stable_samples,
+            timeout_s=timeout_s,
+            interval_s=interval_s,
+            check_frame=check_frame,
+            frame_threshold=frame_threshold,
+            ignore_bounds_jitter_px=ignore_bounds_jitter_px,
+            expected_app=expected_app,
+            guard=guard,
+            abort_on_crash=abort_on_crash,
+            crash_package=crash_package,
+            logcat_lines=logcat_lines,
+        )
 
     def screenshot_som(
         self,

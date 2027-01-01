@@ -133,7 +133,7 @@ def test_mcp_server_handshake_tools_and_som_image(
 
     listed = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert listed is not None
-    assert len(TOOLS) == 23
+    assert len(TOOLS) == 25
     assert len(listed["result"]["tools"]) == len(TOOLS)
     tool_names = {t["name"] for t in listed["result"]["tools"]}
     assert {
@@ -143,6 +143,8 @@ def test_mcp_server_handshake_tools_and_som_image(
         "mobile_files",
         "mobile_call",
         "mobile_guard",
+        "mobile_wait_stable",
+        "mobile_trace_report",
     } <= tool_names
 
     # SoM screenshot returns both JSON metadata text block and base64 image block

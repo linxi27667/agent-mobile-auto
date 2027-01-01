@@ -54,6 +54,7 @@ from agent_mobile_auto.protocol import Envelope, parse_scoped_ref
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
+from agent_mobile_auto.trace import compile_trace_report
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -428,6 +429,52 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "mobile_wait_stable",
+        "description": "Wait deterministically until consecutive UI snapshots (and optional perceptual frame dHash) settle within a debounce window, with optional UI condition matching and Android Logcat crash/ANR abort triggers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DEVICE_PROPS,
+                "stable_ms": {"type": "number", "default": 600.0},
+                "min_stable_samples": {"type": "integer", "default": 2},
+                "timeout_s": {"type": "number", "default": 10.0},
+                "interval_s": {"type": "number", "default": 0.25},
+                "check_frame": {"type": "boolean", "default": False},
+                "frame_threshold": {"type": "integer", "default": 2},
+                "ignore_bounds_jitter_px": {"type": "integer", "default": 0},
+                "app": {"type": "string"},
+                "text": {"type": "string"},
+                "exact": {"type": "boolean", "default": False},
+                "role": {"type": "string"},
+                "resource_id": {"type": "string"},
+                "gone": {"type": "boolean", "default": False},
+                "assertions": {"type": "array", "items": {"type": "object"}},
+                "abort_on_crash": {"type": "boolean", "default": False},
+                "crash_package": {"type": "string"},
+            },
+            "required": ["platform", "device"],
+        },
+    },
+    {
+        "name": "mobile_trace_report",
+        "description": "Compile a PhaseJournal JSONL or structured action trace (+ optional screenshots) into a zero-CDN single-file interactive HTML timeline & audit report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trace_path": {"type": "string", "description": "Local path to trace or PhaseJournal JSONL/JSON file"},
+                "trace": {"type": ["array", "object", "string"], "description": "Optional inline trace array/object/JSONL string"},
+                "journal_path": {"type": "string", "description": "Optional companion PhaseJournal JSONL file"},
+                "screenshots_dir": {"type": "string"},
+                "out_path": {"type": "string", "description": "Output HTML file path"},
+                "title": {"type": "string"},
+                "embed_screenshots": {"type": "boolean", "default": True},
+                "max_screenshot_width": {"type": "integer", "default": 720},
+                "write_file": {"type": "boolean", "default": True},
+                "include_html": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 
@@ -684,6 +731,25 @@ class MobileMcpServer:
                 )
             raise InvalidArgsError(f"Unsupported mobile_guard action {act!r}")
 
+        if name == "mobile_trace_report":
+            src: Any = args.get("trace_path") if args.get("trace_path") is not None else args.get("trace")
+            if src is None:
+                raise InvalidArgsError("mobile_trace_report requires 'trace_path' or 'trace'")
+            res = compile_trace_report(
+                src,
+                journal_path=args.get("journal_path"),
+                screenshots_dir=args.get("screenshots_dir"),
+                out_path=args.get("out_path"),
+                title=str(
+                    args.get("title") or "agent-mobile-auto Visual Trace & PhaseJournal Audit Report"
+                ),
+                embed_screenshots=bool(args.get("embed_screenshots", True)),
+                max_screenshot_width=int(args.get("max_screenshot_width", 720)),
+                write_file=bool(args.get("write_file", True)),
+                include_html=bool(args.get("include_html", False)),
+            )
+            return self._text_block(Envelope.success(name, res))
+
         if name == "mobile_audit_logcat":
             pkg = str(args["package"]).strip() if args.get("package") else None
             fail_strict = not bool(args.get("allow_strict_mode", False))
@@ -794,6 +860,47 @@ class MobileMcpServer:
                     },
                 )
             )
+
+        if name == "mobile_wait_stable":
+            raw_assertions = args.get("assertions")
+            has_pred = isinstance(raw_assertions, list) or any(
+                args.get(k) for k in ("text", "role", "resource_id")
+            )
+            if has_pred:
+                res = adapter.wait_until(
+                    assertions=raw_assertions if isinstance(raw_assertions, list) else None,
+                    text=args.get("text"),
+                    exact=bool(args.get("exact", False)),
+                    role=args.get("role"),
+                    resource_id=args.get("resource_id"),
+                    app=args.get("app"),
+                    gone=bool(args.get("gone", False)),
+                    settle_ms=float(args.get("stable_ms", 600.0)),
+                    min_stable_samples=int(args.get("min_stable_samples", 2)),
+                    timeout_s=float(args.get("timeout_s", 10.0)),
+                    interval_s=float(args.get("interval_s", 0.25)),
+                    check_frame=bool(args.get("check_frame", False)),
+                    frame_threshold=int(args.get("frame_threshold", 2)),
+                    ignore_bounds_jitter_px=int(args.get("ignore_bounds_jitter_px", 0)),
+                    expected_app=args.get("app"),
+                    abort_on_crash=bool(args.get("abort_on_crash", False)),
+                    crash_package=args.get("crash_package"),
+                )
+            else:
+                res = adapter.wait_stable(
+                    stable_ms=float(args.get("stable_ms", 600.0)),
+                    min_stable_samples=int(args.get("min_stable_samples", 2)),
+                    timeout_s=float(args.get("timeout_s", 10.0)),
+                    interval_s=float(args.get("interval_s", 0.25)),
+                    check_frame=bool(args.get("check_frame", False)),
+                    frame_threshold=int(args.get("frame_threshold", 2)),
+                    ignore_bounds_jitter_px=int(args.get("ignore_bounds_jitter_px", 0)),
+                    expected_app=args.get("app"),
+                    abort_on_crash=bool(args.get("abort_on_crash", False)),
+                    crash_package=args.get("crash_package"),
+                )
+            save_tracker(state_path, adapter.tracker)
+            return self._text_block(Envelope.success(name, res.to_dict()))
 
         if name == "mobile_screenshot":
             fmt = str(args.get("format", "PNG")).upper()

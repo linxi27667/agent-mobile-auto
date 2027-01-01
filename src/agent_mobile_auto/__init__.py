@@ -6,6 +6,7 @@ from agent_mobile_auto.backends.scrcpy_control import (
     detect_scrcpy_version,
     encode_set_clipboard_event,
 )
+from agent_mobile_auto.errors import CrashAbortError
 from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
 from agent_mobile_auto.guards import (
     InteractionGuard,
@@ -57,11 +58,20 @@ from agent_mobile_auto.telephony import (
     parse_telephony_registry,
     send_dtmf,
 )
+from agent_mobile_auto.trace import (
+    TRACE_REPORT_SCHEMA_VERSION,
+    compile_trace_report,
+    load_trace_events,
+    render_trace_report_html,
+    summarize_trace,
+)
+from agent_mobile_auto.wait import StabilityResult, wait_stable, wait_until
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "ActionResult",
+    "CrashAbortError",
     "Envelope",
     "ErrorInfo",
     "InteractionGuard",
@@ -72,7 +82,9 @@ __all__ = [
     "ScreenLine",
     "ShareDialogTarget",
     "ShareExitStatus",
+    "StabilityResult",
     "SwipeDirection",
+    "TRACE_REPORT_SCHEMA_VERSION",
     "TargetSpec",
     "TaskState",
     "__version__",
@@ -84,6 +96,7 @@ __all__ = [
     "audit_logcat",
     "audit_logcat_file",
     "canonical_device_id",
+    "compile_trace_report",
     "compile_trace_to_pipeline",
     "compile_trace_to_python",
     "cut_or_unreadable_match",
@@ -99,12 +112,15 @@ __all__ = [
     "hangup_call",
     "has_modal_risk_signal",
     "is_network_device_id",
+    "load_trace_events",
     "parse_audio_mode",
     "parse_telephony_registry",
+    "render_trace_report_html",
     "search_result_hits",
     "select_collision_free_short_query",
     "send_dtmf",
     "shows_target_name",
+    "summarize_trace",
     "title_matches_target",
     "truncated_group_hits",
     "verify_search_box_echo",
@@ -113,6 +129,8 @@ __all__ = [
     "verify_share_sheet_exit",
     "verify_short_query_echo",
     "wait_past_notification_banner",
+    "wait_stable",
     "wait_top_header_visible",
+    "wait_until",
     "wait_until_device_idle",
 ]

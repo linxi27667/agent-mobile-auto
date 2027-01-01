@@ -133,6 +133,76 @@ class MobileSession:
         self._record("wait", t0, True, {"snapshot_id": snap.snapshot_id, "matched": len(matches)})
         return snap
 
+    def wait_stable(
+        self,
+        *,
+        stable_ms: float = 600.0,
+        min_stable_samples: int = 2,
+        timeout_s: float = 10.0,
+        interval_s: float = 0.25,
+        check_frame: bool = False,
+        frame_threshold: int = 2,
+        ignore_bounds_jitter_px: int = 0,
+        expected_app: str | None = None,
+        abort_on_crash: bool = False,
+        crash_package: str | None = None,
+    ) -> UISnapshot:
+        t0 = time.perf_counter()
+        res = self._adapter.wait_stable(
+            stable_ms=stable_ms,
+            min_stable_samples=min_stable_samples,
+            timeout_s=timeout_s,
+            interval_s=interval_s,
+            check_frame=check_frame,
+            frame_threshold=frame_threshold,
+            ignore_bounds_jitter_px=ignore_bounds_jitter_px,
+            expected_app=expected_app,
+            abort_on_crash=abort_on_crash,
+            crash_package=crash_package,
+        )
+        self._record("wait_stable", t0, True, res.to_dict())
+        return res.snapshot
+
+    def wait_until(
+        self,
+        *,
+        predicate: Any | None = None,
+        assertions: list[dict[str, Any]] | None = None,
+        text: str | None = None,
+        exact: bool = False,
+        role: str | None = None,
+        resource_id: str | None = None,
+        app: str | None = None,
+        gone: bool = False,
+        settle_ms: float = 0.0,
+        timeout_s: float = 10.0,
+        interval_s: float = 0.25,
+        check_frame: bool = False,
+        frame_threshold: int = 2,
+        abort_on_crash: bool = False,
+        crash_package: str | None = None,
+    ) -> UISnapshot:
+        t0 = time.perf_counter()
+        res = self._adapter.wait_until(
+            predicate=predicate,
+            assertions=assertions,
+            text=text,
+            exact=exact,
+            role=role,
+            resource_id=resource_id,
+            app=app,
+            gone=gone,
+            settle_ms=settle_ms,
+            timeout_s=timeout_s,
+            interval_s=interval_s,
+            check_frame=check_frame,
+            frame_threshold=frame_threshold,
+            abort_on_crash=abort_on_crash,
+            crash_package=crash_package,
+        )
+        self._record("wait_until", t0, True, res.to_dict())
+        return res.snapshot
+
     def tap(
         self,
         target: str,

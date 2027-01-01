@@ -34,6 +34,7 @@ class ErrorCode(StrEnum):
     ATTEMPT_REUSED = "ATTEMPT_REUSED"
     RISK_SIGNAL = "RISK_SIGNAL"
     SEARCH_VERIFICATION_FAILED = "SEARCH_VERIFICATION_FAILED"
+    CRASH_ABORT = "CRASH_ABORT"
 
 
 class MobileAutoError(RuntimeError):
@@ -159,3 +160,11 @@ class SearchVerificationError(MobileAutoError):
             merged["search_failure"] = search_failure
         super().__init__(message, code=code, details=merged)
         self.search_failure = search_failure
+
+
+class CrashAbortError(MobileAutoError):
+    """Raised when an Android Logcat fatal crash, ANR, native crash, or OOM aborts a wait."""
+
+    code = ErrorCode.CRASH_ABORT
+    retryable = False
+    exit_code = 1

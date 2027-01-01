@@ -68,6 +68,7 @@ from agent_mobile_auto.recorder import export_workflow
 from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
+from agent_mobile_auto.trace import compile_trace_report
 
 
 def _configure_stdio() -> None:
@@ -188,6 +189,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--gone", action="store_true", help="Wait until condition no longer matches")
     p_wait.add_argument("--timeout", type=float, default=10.0)
     p_wait.add_argument("--interval", type=float, default=0.4)
+
+    p_wstable = sub.add_parser(
+        "wait-stable",
+        help="Wait deterministically until consecutive UI snapshots (+ optional frame dHash) settle",
+    )
+    _add_device_args(p_wstable)
+    p_wstable.add_argument("--stable-ms", type=float, default=600.0, help="Debounce settle window in ms (default: 600)")
+    p_wstable.add_argument("--min-samples", type=int, default=2, help="Minimum consecutive stable samples (default: 2)")
+    p_wstable.add_argument("--timeout", type=float, default=10.0, help="Timeout in seconds (default: 10)")
+    p_wstable.add_argument("--interval", type=float, default=0.25, help="Poll interval in seconds (default: 0.25)")
+    p_wstable.add_argument("--check-frame", action="store_true", help="Also require perceptual frame dHash stability")
+    p_wstable.add_argument("--frame-threshold", type=int, default=2, help="Max dHash Hamming distance for frame settle")
+    p_wstable.add_argument("--jitter-px", type=int, default=0, help="Optional bounds jitter tolerance in pixels")
+    p_wstable.add_argument("--app", default=None, help="Optional expected foreground package/bundle ID")
+    p_wstable.add_argument("--text", default=None, help="Optional text condition (uses wait_until + settle_ms)")
+    p_wstable.add_argument("--exact", action="store_true")
+    p_wstable.add_argument("--role", default=None)
+    p_wstable.add_argument("--resource-id", default=None)
+    p_wstable.add_argument("--gone", action="store_true")
+    p_wstable.add_argument("--assertions", default=None, help="Optional JSON assertions array for wait_until")
+    p_wstable.add_argument("--abort-on-crash", action="store_true", help="Abort immediately on Android Logcat fatal/ANR/OOM")
+    p_wstable.add_argument("--crash-package", default=None, help="Optional Android package filter for crash abort")
 
     p_shot = sub.add_parser("screenshot", help="Capture raw or Set-of-Mark (SoM) annotated screenshot")
     _add_device_args(p_shot)
@@ -373,6 +396,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--skip-failed", action="store_true", help="Skip trace steps marked ok=false")
     p_export.add_argument("--continue-on-error", action="store_true", help="Set stop_on_error=false on JSON pipeline")
     p_export.add_argument("--raw", action="store_true", help="Print compiled workflow directly without JSON envelope")
+
+    p_trep = sub.add_parser(
+        "trace-report",
+        help="Compile PhaseJournal / trace JSONL + screenshots into a zero-CDN interactive HTML audit report",
+    )
+    p_trep.add_argument("trace_path", type=Path, nargs="?", default=None, help="Input trace or PhaseJournal JSONL/JSON file")
+    p_trep.add_argument("--file", type=Path, default=None, help="Optional alias for input trace file")
+    p_trep.add_argument("--journal", type=Path, default=None, help="Optional companion PhaseJournal JSONL file")
+    p_trep.add_argument("--screenshots-dir", type=Path, default=None, help="Optional directory to resolve relative screenshot paths")
+    p_trep.add_argument("--out", type=Path, default=None, help="Output standalone HTML path")
+    p_trep.add_argument("--title", default="agent-mobile-auto Visual Trace & PhaseJournal Audit Report")
+    p_trep.add_argument("--max-screenshot-width", type=int, default=720)
+    p_trep.add_argument("--no-embed-screenshots", action="store_true", help="Skip base64 embedding of screenshot files")
+    p_trep.add_argument("--summary-only", action="store_true", help="Return parsed summary JSON without writing HTML")
 
     return parser
 
@@ -779,6 +816,27 @@ def main(argv: list[str] | None = None) -> int:
             _emit(Envelope.failure(f"guard.{args.guard_cmd}", exc))
             return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
+    if cmd == "trace-report":
+        try:
+            src_path = args.trace_path or args.file
+            if src_path is None:
+                raise InvalidArgsError("trace-report requires <trace_path> or --file <path>")
+            res = compile_trace_report(
+                src_path,
+                journal_path=args.journal,
+                screenshots_dir=args.screenshots_dir,
+                out_path=args.out,
+                title=args.title,
+                embed_screenshots=not args.no_embed_screenshots,
+                max_screenshot_width=args.max_screenshot_width,
+                write_file=not args.summary_only,
+            )
+            _emit(Envelope.success("trace-report", res))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("trace-report", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
     if cmd == "export-workflow":
         try:
             if args.file is not None:
@@ -1085,6 +1143,58 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except Exception as exc:
             _emit(Envelope.failure("wait", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+        finally:
+            adapter.close()
+
+    if cmd == "wait-stable":
+        try:
+            adapter.connect()
+            parsed_assertions: list[dict[str, Any]] | None = None
+            if args.assertions is not None:
+                raw_a = json.loads(args.assertions)
+                if not isinstance(raw_a, list):
+                    raise InvalidArgsError("--assertions must decode to a JSON array")
+                parsed_assertions = raw_a
+            has_pred = parsed_assertions is not None or any((args.text, args.role, args.resource_id))
+            if has_pred:
+                res = adapter.wait_until(
+                    assertions=parsed_assertions,
+                    text=args.text,
+                    exact=args.exact,
+                    role=args.role,
+                    resource_id=args.resource_id,
+                    app=args.app,
+                    gone=args.gone,
+                    settle_ms=args.stable_ms,
+                    min_stable_samples=args.min_samples,
+                    timeout_s=args.timeout,
+                    interval_s=args.interval,
+                    check_frame=args.check_frame,
+                    frame_threshold=args.frame_threshold,
+                    ignore_bounds_jitter_px=args.jitter_px,
+                    expected_app=args.app,
+                    abort_on_crash=args.abort_on_crash,
+                    crash_package=args.crash_package,
+                )
+            else:
+                res = adapter.wait_stable(
+                    stable_ms=args.stable_ms,
+                    min_stable_samples=args.min_samples,
+                    timeout_s=args.timeout,
+                    interval_s=args.interval,
+                    check_frame=args.check_frame,
+                    frame_threshold=args.frame_threshold,
+                    ignore_bounds_jitter_px=args.jitter_px,
+                    expected_app=args.app,
+                    abort_on_crash=args.abort_on_crash,
+                    crash_package=args.crash_package,
+                )
+            save_tracker(state_path, adapter.tracker)
+            _emit(Envelope.success("wait-stable", res.to_dict()))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("wait-stable", exc))
             return exc.exit_code if isinstance(exc, MobileAutoError) else 1
         finally:
             adapter.close()
