@@ -55,6 +55,12 @@ from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
 from agent_mobile_auto.trace import compile_trace_report
+from agent_mobile_auto.uitree_audit import (
+    PRE_TAP_MAX_SHIFT_PX,
+    compile_uitree_audit_report,
+    diff_android_uitree,
+    lint_automation_playbook,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -475,6 +481,50 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "mobile_uitree_diff",
+        "description": "Offline Android uiautomator XML hierarchy diff outputting added/removed/modified control trees, resource-id/content-desc/bounds drift inventory, drift_score, and optional zero-CDN HTML audit card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before_xml": {
+                    "type": "string",
+                    "description": "Baseline Android uiautomator XML string or local file path",
+                },
+                "after_xml": {
+                    "type": "string",
+                    "description": "Updated Android uiautomator XML string or local file path",
+                },
+                "bounds_shift_threshold_px": {"type": "number", "default": 24.0},
+                "out_json_path": {"type": "string", "description": "Optional JSON audit report output path"},
+                "out_html_path": {"type": "string", "description": "Optional zero-CDN HTML audit card output path"},
+                "title": {"type": "string"},
+                "include_html": {"type": "boolean", "default": False},
+            },
+            "required": ["before_xml", "after_xml"],
+        },
+    },
+    {
+        "name": "mobile_lint_playbook",
+        "description": "Static selector & safety linter for mobile automation playbooks (flags raw coordinate taps, unanchored fragile indices, missing timeout/fallback, high-risk submit/payment nodes without human confirmation gates, and drifted selectors) with JSON + optional zero-CDN HTML audit card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "playbook": {
+                    "type": ["array", "object", "string"],
+                    "description": "Automation playbook steps array, object {steps:[...]}, JSON string, or local file path",
+                },
+                "before_xml": {"type": "string", "description": "Optional baseline Android XML for selector drift cross-check"},
+                "after_xml": {"type": "string", "description": "Optional updated Android XML for selector drift cross-check"},
+                "strict": {"type": "boolean", "default": False},
+                "out_json_path": {"type": "string", "description": "Optional JSON audit report output path"},
+                "out_html_path": {"type": "string", "description": "Optional zero-CDN HTML audit card output path"},
+                "title": {"type": "string"},
+                "include_html": {"type": "boolean", "default": False},
+            },
+            "required": ["playbook"],
+        },
+    },
 ]
 
 
@@ -748,6 +798,57 @@ class MobileMcpServer:
                 write_file=bool(args.get("write_file", True)),
                 include_html=bool(args.get("include_html", False)),
             )
+            return self._text_block(Envelope.success(name, res))
+
+        if name == "mobile_uitree_diff":
+            before_xml = args.get("before_xml")
+            after_xml = args.get("after_xml")
+            if before_xml is None or after_xml is None:
+                raise InvalidArgsError("mobile_uitree_diff requires 'before_xml' and 'after_xml'")
+            shift_lim = float(args.get("bounds_shift_threshold_px", PRE_TAP_MAX_SHIFT_PX))
+            if (
+                args.get("out_json_path") is not None
+                or args.get("out_html_path") is not None
+                or bool(args.get("include_html", False))
+            ):
+                res = compile_uitree_audit_report(
+                    before_xml=before_xml,
+                    after_xml=after_xml,
+                    bounds_shift_threshold_px=shift_lim,
+                    title=str(args.get("title") or "agent-mobile-auto Android UI Tree Drift Audit Card"),
+                    out_json_path=args.get("out_json_path"),
+                    out_html_path=args.get("out_html_path"),
+                    include_html=bool(args.get("include_html", False)),
+                )
+            else:
+                res = diff_android_uitree(before_xml, after_xml, bounds_shift_threshold_px=shift_lim)
+            return self._text_block(Envelope.success(name, res))
+
+        if name == "mobile_lint_playbook":
+            pb = args.get("playbook")
+            if pb is None:
+                raise InvalidArgsError("mobile_lint_playbook requires 'playbook'")
+            before_xml = args.get("before_xml")
+            after_xml = args.get("after_xml")
+            strict = bool(args.get("strict", False))
+            if (
+                (before_xml is not None and after_xml is not None)
+                or args.get("out_json_path") is not None
+                or args.get("out_html_path") is not None
+                or bool(args.get("include_html", False))
+            ):
+                res = compile_uitree_audit_report(
+                    before_xml=before_xml,
+                    after_xml=after_xml,
+                    playbook=pb,
+                    strict=strict,
+                    title=str(args.get("title") or "agent-mobile-auto Playbook Selector & Safety Audit Card"),
+                    out_json_path=args.get("out_json_path"),
+                    out_html_path=args.get("out_html_path"),
+                    include_html=bool(args.get("include_html", False)),
+                )
+            else:
+                res = lint_automation_playbook(pb, after_xml=after_xml, strict=strict)
             return self._text_block(Envelope.success(name, res))
 
         if name == "mobile_audit_logcat":

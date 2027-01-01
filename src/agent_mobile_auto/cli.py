@@ -69,6 +69,12 @@ from agent_mobile_auto.runner import run_code
 from agent_mobile_auto.som import compress_screenshot
 from agent_mobile_auto.telephony import dial_number, get_call_state, hangup_call, send_dtmf
 from agent_mobile_auto.trace import compile_trace_report
+from agent_mobile_auto.uitree_audit import (
+    PRE_TAP_MAX_SHIFT_PX,
+    compile_uitree_audit_report,
+    diff_android_uitree,
+    lint_automation_playbook,
+)
 
 
 def _configure_stdio() -> None:
@@ -410,6 +416,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_trep.add_argument("--max-screenshot-width", type=int, default=720)
     p_trep.add_argument("--no-embed-screenshots", action="store_true", help="Skip base64 embedding of screenshot files")
     p_trep.add_argument("--summary-only", action="store_true", help="Return parsed summary JSON without writing HTML")
+
+    p_udiff = sub.add_parser(
+        "uitree-diff",
+        help="Offline Android uiautomator XML hierarchy diff and resource-id/content-desc/bounds drift inventory",
+    )
+    p_udiff.add_argument("before_xml", type=Path, help="Baseline Android uiautomator XML dump file")
+    p_udiff.add_argument("after_xml", type=Path, help="Updated Android uiautomator XML dump file")
+    p_udiff.add_argument(
+        "--shift-limit-px",
+        type=float,
+        default=PRE_TAP_MAX_SHIFT_PX,
+        help="Bounds center shift threshold in pixels (default: 24.0)",
+    )
+    p_udiff.add_argument("--out-json", type=Path, default=None, help="Optional JSON audit report output path")
+    p_udiff.add_argument("--out-html", type=Path, default=None, help="Optional zero-CDN HTML audit card output path")
+    p_udiff.add_argument("--title", default="agent-mobile-auto Android UI Tree Drift Audit Card")
+
+    p_lint = sub.add_parser(
+        "lint-playbook",
+        help="Static selector & safety linter for mobile automation playbooks (+ optional XML drift cross-check)",
+    )
+    p_lint.add_argument("playbook", type=Path, nargs="?", default=None, help="Path to automation playbook JSON file")
+    p_lint.add_argument("--file", type=Path, default=None, help="Optional alias for playbook JSON path")
+    p_lint.add_argument("--stdin", action="store_true", help="Read playbook JSON from stdin")
+    p_lint.add_argument("--before-xml", type=Path, default=None, help="Optional baseline Android XML for cross-check")
+    p_lint.add_argument("--after-xml", type=Path, default=None, help="Optional updated Android XML for cross-check")
+    p_lint.add_argument("--strict", action="store_true", help="Fail on any medium/low finding as well")
+    p_lint.add_argument("--out-json", type=Path, default=None, help="Optional JSON audit report output path")
+    p_lint.add_argument("--out-html", type=Path, default=None, help="Optional zero-CDN HTML audit card output path")
+    p_lint.add_argument("--title", default="agent-mobile-auto Playbook Selector & Safety Audit Card")
 
     return parser
 
@@ -835,6 +871,84 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except Exception as exc:
             _emit(Envelope.failure("trace-report", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "uitree-diff":
+        try:
+            if args.out_json is not None or args.out_html is not None:
+                res = compile_uitree_audit_report(
+                    before_xml=args.before_xml,
+                    after_xml=args.after_xml,
+                    bounds_shift_threshold_px=args.shift_limit_px,
+                    title=args.title,
+                    out_json_path=args.out_json,
+                    out_html_path=args.out_html,
+                )
+            else:
+                res = diff_android_uitree(
+                    args.before_xml,
+                    args.after_xml,
+                    bounds_shift_threshold_px=args.shift_limit_px,
+                )
+            _emit(Envelope.success("uitree-diff", res))
+            return 0
+        except Exception as exc:
+            _emit(Envelope.failure("uitree-diff", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
+
+    if cmd == "lint-playbook":
+        try:
+            pb_source: Any
+            if args.stdin:
+                pb_source = sys.stdin.read()
+            else:
+                pb_source = args.playbook or args.file
+            if pb_source is None:
+                raise InvalidArgsError("lint-playbook requires <playbook.json>, --file, or --stdin")
+
+            if (
+                args.before_xml is not None
+                or args.after_xml is not None
+                or args.out_json is not None
+                or args.out_html is not None
+            ):
+                if args.before_xml is not None and args.after_xml is not None:
+                    res = compile_uitree_audit_report(
+                        before_xml=args.before_xml,
+                        after_xml=args.after_xml,
+                        playbook=pb_source,
+                        strict=bool(args.strict),
+                        title=args.title,
+                        out_json_path=args.out_json,
+                        out_html_path=args.out_html,
+                    )
+                    passed = bool(res["report"]["playbook_lint"]["passed"])
+                else:
+                    lint_res = lint_automation_playbook(
+                        pb_source,
+                        after_xml=args.after_xml,
+                        strict=bool(args.strict),
+                    )
+                    if args.out_json is not None or args.out_html is not None:
+                        res = compile_uitree_audit_report(
+                            playbook=pb_source,
+                            strict=bool(args.strict),
+                            title=args.title,
+                            out_json_path=args.out_json,
+                            out_html_path=args.out_html,
+                        )
+                        passed = bool(res["report"]["playbook_lint"]["passed"])
+                    else:
+                        res = lint_res
+                        passed = bool(lint_res["passed"])
+            else:
+                res = lint_automation_playbook(pb_source, strict=bool(args.strict))
+                passed = bool(res["passed"])
+
+            _emit(Envelope.success("lint-playbook", res))
+            return 0 if passed else 1
+        except Exception as exc:
+            _emit(Envelope.failure("lint-playbook", exc))
             return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
     if cmd == "export-workflow":
