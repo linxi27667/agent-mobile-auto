@@ -12,7 +12,8 @@ from typing import Any
 from agent_mobile_auto.adapters import AndroidAdapter, AndroidDriverMode, IosAdapter
 from agent_mobile_auto.assertions import evaluate_ui_assertions
 from agent_mobile_auto.backends.ios_device import IosDeviceBackend, IosDeviceError
-from agent_mobile_auto.errors import InvalidArgsError, StaleSnapshotError
+from agent_mobile_auto.errors import InvalidArgsError, MobileAutoError, StaleSnapshotError
+from agent_mobile_auto.guards import ATTEMPT_ID_RE
 from agent_mobile_auto.locators import is_semantic_locator
 from agent_mobile_auto.paths import resolve_adb_exe
 from agent_mobile_auto.protocol import parse_scoped_ref
@@ -246,37 +247,80 @@ def batch_requires_write(steps: list[dict[str, Any]]) -> bool:
     return any(str(s.get("action") or s.get("command") or "").strip().lower() in MUTATING_BATCH_ACTIONS for s in steps)
 
 
+def _report_batch_progress(stage: str, progress_file: Path | str | None = None) -> None:
+    """Best-effort ASCII stage token writer for external monitors; never writes content."""
+    target = str(progress_file) if progress_file is not None else os.environ.get("AGENT_MOBILE_PROGRESS_FILE", "").strip()
+    if not target or not stage:
+        return
+    try:
+        with open(target, "a", encoding="ascii") as handle:
+            handle.write(stage + "\n")
+    except OSError:
+        pass
+
+
 def execute_batch(
     adapter: AndroidAdapter | IosAdapter,
     steps: list[dict[str, Any]],
     *,
     stop_on_error: bool = True,
     receipt: bool = False,
+    attempt_id: str | None = None,
+    progress_file: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute a multi-step action pipeline within a single live adapter session."""
+    clean_attempt_id: str | None = None
+    if attempt_id is not None:
+        cand = str(attempt_id).strip()
+        if not ATTEMPT_ID_RE.fullmatch(cand):
+            raise InvalidArgsError(
+                f"Invalid attempt_id {attempt_id!r}; expected 6..64 [A-Za-z0-9_-]",
+                details={"attempt_id": cand[:64]},
+            )
+        clean_attempt_id = cand
+
     if not isinstance(steps, list) or not steps:
-        raise InvalidArgsError("batch steps must be a non-empty JSON array")
+        raise InvalidArgsError(
+            "batch steps must be a non-empty JSON array",
+            details={"attempt_id": clean_attempt_id} if clean_attempt_id else None,
+        )
 
     results: list[dict[str, Any]] = []
     completed = 0
     failures = 0
     first_failure: dict[str, Any] | None = None
+    first_error_code: str | None = None
     state = "SUCCESS"
+    mutated = False
+    uncertain_any = False
     started = time.perf_counter()
+    _report_batch_progress("batch_start", progress_file)
 
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
-            raise InvalidArgsError(f"batch step[{idx}] must be an object")
+            raise InvalidArgsError(
+                f"batch step[{idx}] must be an object",
+                details={"attempt_id": clean_attempt_id} if clean_attempt_id else None,
+            )
         action = str(step.get("action") or step.get("command") or "").strip().lower()
         if not action:
-            raise InvalidArgsError(f"batch step[{idx}] missing 'action'")
+            raise InvalidArgsError(
+                f"batch step[{idx}] missing 'action'",
+                details={"attempt_id": clean_attempt_id} if clean_attempt_id else None,
+            )
 
+        is_mutating = action in MUTATING_BATCH_ACTIONS
+        _report_batch_progress(f"step:{idx}:{action[:32]}", progress_file)
         t0 = time.perf_counter()
         try:
             verify_frame = bool(step.get("verify_frame_change", False))
             before_png = adapter.screenshot() if verify_frame else None
+            if is_mutating:
+                mutated = True
             out = _run_single_batch_step(adapter, action, step, include_details=not receipt)
             uncertain = out.get("state") == "NEEDS_REVIEW"
+            if uncertain:
+                uncertain_any = True
             if before_png is not None and not uncertain:
                 threshold = int(step.get("frame_threshold", 3))
                 out["frame_diff"] = adapter.verify_frame_change(before_png, threshold=threshold)
@@ -285,6 +329,8 @@ def execute_batch(
         except Exception as exc:
             uncertain = False
             step_ok = False
+            if first_error_code is None and isinstance(exc, MobileAutoError):
+                first_error_code = str(exc.code)
             details = {"error": str(exc)}
 
         completed += 1
@@ -299,21 +345,30 @@ def execute_batch(
             if stop_on_error or uncertain:
                 break
 
+    _report_batch_progress(f"batch_done:{state.lower()}", progress_file)
+    phase = "possibly_mutated" if uncertain_any else ("mutated" if mutated else "untouched")
     summary: dict[str, Any] = {
         "ok": failures == 0,
         "completed": completed,
         "total": len(steps),
     }
+    if clean_attempt_id is not None:
+        summary["attempt_id"] = clean_attempt_id
     if receipt:
-        return {
+        payload: dict[str, Any] = {
             **summary,
             "state": state,
+            "phase": phase,
             "failures": failures,
             "first_failure": first_failure,
             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
         }
+        if first_error_code is not None:
+            payload["error_code"] = first_error_code
+        return payload
     return {
         **summary,
+        "phase": phase,
         "steps": results,
     }
 

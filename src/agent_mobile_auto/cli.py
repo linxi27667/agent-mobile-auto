@@ -37,6 +37,15 @@ from agent_mobile_auto.errors import (
     UnsupportedActionError,
 )
 from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
+from agent_mobile_auto.guards import (
+    ScreenLine,
+    TargetSpec,
+    is_share_ui_visible,
+    select_collision_free_short_query,
+    title_matches_target,
+    verify_search_box_echo,
+    verify_short_query_echo,
+)
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -254,6 +263,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--file", type=Path, default=None, help="Read batch JSON steps from file")
     p_batch.add_argument("--continue-on-error", action="store_true")
     p_batch.add_argument("--receipt", action="store_true", help="Return compact status and timing receipt only")
+    p_batch.add_argument("--attempt-id", default=None, help="Optional attempt ID echoed back in receipts and failures")
+
+    p_guard = sub.add_parser("guard", help="Offline reliability guards: short-query collision check, title/echo & share-exit verification")
+    g_sub = p_guard.add_subparsers(dest="guard_cmd", required=True)
+    p_gsq = g_sub.add_parser("short-query", help="Compute a collision-free short search query from target name + rival list")
+    p_gsq.add_argument("--name", required=True)
+    p_gsq.add_argument("--group", action="store_true")
+    p_gsq.add_argument("--rivals-json", default="[]", help="JSON array of rival names")
+    p_gsq.add_argument("--rivals-complete", action="store_true")
+    p_gvt = g_sub.add_parser("verify-title", help="Verify active screen title bar matches target with zero ambiguity")
+    p_gvt.add_argument("--name", required=True)
+    p_gvt.add_argument("--group", action="store_true")
+    p_gvt.add_argument("--rivals-json", default="[]")
+    p_gvt.add_argument("--rivals-complete", action="store_true")
+    p_gvt.add_argument("--lines-json", required=True, help="JSON array of {text, score, x, y} OCR lines")
+    p_gve = g_sub.add_parser("verify-echo", help="Verify search-box OCR echo matches pasted query")
+    p_gve.add_argument("--query", required=True)
+    p_gve.add_argument("--short", action="store_true", help="Require strict whole-line match for short queries")
+    p_gve.add_argument("--lines-json", required=True)
+    p_gse = g_sub.add_parser("verify-share-exit", help="Evaluate positive-proof share-sheet exit condition")
+    p_gse.add_argument("--target-app", required=True)
+    p_gse.add_argument("--home-package", required=True)
+    p_gse.add_argument("--foreground-package", required=True)
+    p_gse.add_argument("--foreground-activity", required=True)
+    p_gse.add_argument("--outside-activity", action="append", default=[])
+    p_gse.add_argument("--lines-json", required=True)
 
     p_exec = sub.add_parser("exec", help="Code-First runner: execute conditional Python workflow in one session")
     _add_device_args(p_exec)
@@ -511,6 +546,7 @@ def _try_forward_to_daemon(cmd: str, args: argparse.Namespace) -> int | None:
                 "steps": resolved_steps,
                 "stop_on_error": not args.continue_on_error,
                 "receipt": bool(getattr(args, "receipt", False)),
+                "attempt_id": getattr(args, "attempt_id", None),
             }
         )
     elif cmd == "exec":
@@ -671,6 +707,77 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "skill":
         print(_load_builtin_skill())
         return 0
+
+    if cmd == "guard":
+        try:
+            if args.guard_cmd == "short-query":
+                rivals = json.loads(args.rivals_json)
+                if not isinstance(rivals, list):
+                    raise InvalidArgsError("--rivals-json must decode to a JSON array")
+                spec = TargetSpec(
+                    args.name,
+                    is_group=bool(args.group),
+                    rivals=[str(r) for r in rivals],
+                    rivals_complete=bool(args.rivals_complete),
+                )
+                query = select_collision_free_short_query(spec)
+                _emit(Envelope.success("guard.short-query", {"short_query": query, "fallback_full": query is None}))
+                return 0
+            if args.guard_cmd == "verify-title":
+                rivals = json.loads(args.rivals_json)
+                raw_lines = json.loads(args.lines_json)
+                if not isinstance(rivals, list) or not isinstance(raw_lines, list):
+                    raise InvalidArgsError("--rivals-json and --lines-json must decode to JSON arrays")
+                spec = TargetSpec(
+                    args.name,
+                    is_group=bool(args.group),
+                    rivals=[str(r) for r in rivals],
+                    rivals_complete=bool(args.rivals_complete),
+                )
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                matched = title_matches_target(lines, spec)
+                _emit(Envelope.success("guard.verify-title", {"matched": matched}))
+                return 0 if matched else 1
+            if args.guard_cmd == "verify-echo":
+                raw_lines = json.loads(args.lines_json)
+                if not isinstance(raw_lines, list):
+                    raise InvalidArgsError("--lines-json must decode to a JSON array")
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                matched = (
+                    verify_short_query_echo(lines, args.query)
+                    if args.short
+                    else verify_search_box_echo(lines, args.query)
+                )
+                _emit(Envelope.success("guard.verify-echo", {"matched": matched, "short": bool(args.short)}))
+                return 0 if matched else 1
+            if args.guard_cmd == "verify-share-exit":
+                raw_lines = json.loads(args.lines_json)
+                if not isinstance(raw_lines, list):
+                    raise InvalidArgsError("--lines-json must decode to a JSON array")
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                fg_pkg = str(args.foreground_package)
+                fg_act = str(args.foreground_activity)
+                outside = (fg_pkg == args.home_package) or (
+                    fg_pkg == args.target_app
+                    and any(fg_act.endswith(suffix) for suffix in (args.outside_activity or []))
+                )
+                sharing = is_share_ui_visible(lines)
+                exited = bool(lines) and not sharing and outside
+                _emit(
+                    Envelope.success(
+                        "guard.verify-share-exit",
+                        {
+                            "exited": exited,
+                            "outside_foreground": outside,
+                            "share_ui_visible": sharing,
+                        },
+                    )
+                )
+                return 0 if exited else 1
+            raise InvalidArgsError(f"Unknown guard subcommand: {args.guard_cmd}")
+        except Exception as exc:
+            _emit(Envelope.failure(f"guard.{args.guard_cmd}", exc))
+            return exc.exit_code if isinstance(exc, MobileAutoError) else 1
 
     if cmd == "export-workflow":
         try:
@@ -892,21 +999,22 @@ def main(argv: list[str] | None = None) -> int:
             if args.raw:
                 print(rendered)
             else:
-                _emit(
-                    Envelope.success(
-                        "observe",
-                        {
-                            "snapshot_id": snap.snapshot_id,
-                            "generation": snap.generation,
-                            "lease_epoch": snap.lease_epoch,
-                            "foreground_app": snap.foreground_app,
-                            "orientation": snap.orientation,
-                            "screen_size": list(snap.screen_size),
-                            "element_count": len(snap.elements),
-                            "rendered": rendered,
-                        },
+                obs_payload: dict[str, Any] = {
+                    "snapshot_id": snap.snapshot_id,
+                    "generation": snap.generation,
+                    "lease_epoch": snap.lease_epoch,
+                    "foreground_app": snap.foreground_app,
+                    "orientation": snap.orientation,
+                    "screen_size": list(snap.screen_size),
+                    "element_count": len(snap.elements),
+                    "rendered": rendered,
+                }
+                if getattr(adapter, "last_observe_degraded", False):
+                    obs_payload["degraded"] = True
+                    obs_payload["degraded_reason"] = str(
+                        getattr(adapter, "last_observe_degraded_reason", "")
                     )
-                )
+                _emit(Envelope.success("observe", obs_payload))
             return 0
         except Exception as exc:
             _emit(Envelope.failure("observe", exc))
@@ -1140,6 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
                 batch_steps,
                 stop_on_error=not args.continue_on_error,
                 receipt=bool(args.receipt),
+                attempt_id=args.attempt_id,
             )
             save_tracker(state_path, adapter.tracker)
             env = Envelope.success("batch", res_dict)

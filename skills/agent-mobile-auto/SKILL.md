@@ -28,6 +28,8 @@ Drive real Android (`uiautomator2` persistent RPC / `adb` fallback) and non-jail
    - Audit Android logs via `agent-mobile logcat-audit --package <pkg>` for `FATAL EXCEPTION`, `ANR`, native `SIGSEGV`/`SIGABRT`, `OutOfMemoryError`, and `StrictMode` violations.
    - Compile recorded action traces into reusable JSON pipelines or deterministic Python replay scripts via `agent-mobile export-workflow --format <json|python>`.
 6. **Respect safety & recovery states**:
+   - If `observe` returns `degraded: true` (e.g. `active_call:MODE_IN_COMMUNICATION` or `uiautomator_timeout`), switch to `screenshot` + `tap_rel`/`tap_xy` + `type` (auto-routes to scrcpy pure-control clipboard paste without interrupting the call or switching IME).
+   - Use `agent-mobile guard {short-query,verify-title,verify-echo,verify-share-exit}` (or MCP `mobile_guard`) for collision-free short search queries, OCR echo/title verification, and positive-proof share-sheet exit checks.
    - If a human is using the phone, set `agent-mobile lease --manual` (automated writes fail closed with exit code `2` / `MANUAL_TAKEOVER`); clear with `--release` afterward.
    - If a mutating call returns `state: "NEEDS_REVIEW"`, **never retry blindly** — call `observe` first to verify whether the action landed.
    - Recover a single wedged device via `agent-mobile lease --recover` (scoped `adb -s <serial> reconnect` or per-UDID WDA runner kill; never run global `adb kill-server`).

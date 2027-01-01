@@ -1,14 +1,17 @@
-"""Optional zero-video Scrcpy binary control socket for sub-15ms Android touch/key injection.
+"""Optional zero-video Scrcpy binary control socket for sub-15ms Android touch/key/clipboard injection.
 
 Runs ``scrcpy-server`` with ``video=false audio=false control=true`` so the phone does NO
 H.264 screen encoding (zero extra GPU/battery heat) and requires NO APK installation (pushed
-temporarily to ``/data/local/tmp/``). When no ``scrcpy-server`` jar is present on the host,
-callers cleanly fall back to persistent uiautomator2 / adbutils socket paths.
+temporarily to ``/data/local/tmp/``). Supports pure-control ``TYPE_SET_CLIPBOARD`` (paste with
+UTF-8/CJK/newline/emoji preservation without switching system IME) and ``TYPE_GET_CLIPBOARD``
+readback. When no ``scrcpy-server`` jar is present on the host, callers cleanly fall back to
+persistent uiautomator2 / adbutils socket paths.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -22,12 +25,22 @@ from agent_mobile_auto.paths import resolve_adb_exe
 # Scrcpy control message types (protocol v2.x / v3.x)
 TYPE_INJECT_KEYCODE = 0
 TYPE_INJECT_TOUCH_EVENT = 2
+TYPE_GET_CLIPBOARD = 8
+TYPE_SET_CLIPBOARD = 9
+
+DEVICE_MSG_CLIPBOARD = 0
+DEVICE_MSG_ACK_CLIPBOARD = 1
+MAX_CLIPBOARD_BYTES = 1 << 18
 
 ACTION_DOWN = 0
 ACTION_UP = 1
 ACTION_MOVE = 2
 
 POINTER_ID_GENERIC_FINGER = 0xFFFFFFFFFFFFFFFE  # -2 as uint64
+
+_SCRCPY_VERSION_CACHE: dict[str, str] = {}
+_SCRCPY_VERSION_RE = re.compile(r"scrcpy\s+([0-9]+(?:\.[0-9]+)+)", re.IGNORECASE)
+_DIR_VERSION_RE = re.compile(r"(?:^|[-_v])(\d+\.\d+(?:\.\d+)*)(?:$|[-_])")
 
 
 def resolve_scrcpy_server_jar(explicit: str | None = None) -> Path | None:
@@ -56,6 +69,59 @@ def resolve_scrcpy_server_jar(explicit: str | None = None) -> Path | None:
     return None
 
 
+def detect_scrcpy_version(server_jar: Path | None = None, *, explicit: str | None = None) -> str:
+    """Detect scrcpy protocol version: explicit > env > ``scrcpy --version`` > dir name > ``3.1``."""
+    if explicit and explicit.strip():
+        return explicit.strip()
+    env_val = os.environ.get("AGENT_MOBILE_SCRCPY_VERSION", "").strip()
+    if env_val:
+        return env_val
+
+    exe_candidates: list[Path] = []
+    if server_jar is not None:
+        parent = server_jar.resolve().parent
+        exe_candidates.extend([parent / "scrcpy.exe", parent / "scrcpy"])
+    which_exe = shutil.which("scrcpy")
+    if which_exe:
+        exe_candidates.append(Path(which_exe))
+
+    seen: set[str] = set()
+    for cand in exe_candidates:
+        if not cand.is_file():
+            continue
+        cache_key = os.path.normcase(os.path.abspath(str(cand)))
+        if cache_key in seen:
+            continue
+        seen.add(cache_key)
+        cached = _SCRCPY_VERSION_CACHE.get(cache_key)
+        if cached:
+            return cached
+        try:
+            res = subprocess.run(
+                [str(cand), "--version"],
+                capture_output=True,
+                text=True,
+                errors="ignore",
+                timeout=2.0,
+                check=False,
+            )
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+            m = _SCRCPY_VERSION_RE.search(combined)
+            if m:
+                version = m.group(1)
+                _SCRCPY_VERSION_CACHE[cache_key] = version
+                return version
+        except Exception:
+            continue
+
+    if server_jar is not None:
+        m = _DIR_VERSION_RE.search(server_jar.resolve().parent.name)
+        if m:
+            return m.group(1)
+
+    return "3.1"
+
+
 def encode_touch_event(
     action: int,
     x: int,
@@ -67,7 +133,6 @@ def encode_touch_event(
     pressure: float = 1.0,
 ) -> bytes:
     """Encode a 32-byte Scrcpy v2/v3 ``INJECT_TOUCH_EVENT`` binary packet."""
-    # Fixed-point u16 pressure: 0xFFFF for down/move, 0 for up
     u16_pressure = 0 if action == ACTION_UP else max(0, min(0xFFFF, int(round(pressure * 0xFFFF))))
     return struct.pack(
         ">BBQiihhHII",
@@ -84,6 +149,19 @@ def encode_touch_event(
     )
 
 
+def encode_set_clipboard_event(text: str, *, paste: bool = True, sequence: int = 0) -> bytes:
+    """Encode Scrcpy ``TYPE_SET_CLIPBOARD`` (type=9) with UTF-8 payload (preserves CJK, newlines, emoji)."""
+    payload = text.encode("utf-8")
+    header = struct.pack(
+        ">BQBI",
+        TYPE_SET_CLIPBOARD,
+        int(sequence) & 0xFFFFFFFFFFFFFFFF,
+        1 if paste else 0,
+        len(payload),
+    )
+    return header + payload
+
+
 def encode_keycode_event(action: int, keycode: int, *, repeat: int = 0, metastate: int = 0) -> bytes:
     """Encode a 14-byte Scrcpy ``INJECT_KEYCODE`` binary packet."""
     return struct.pack(
@@ -97,7 +175,7 @@ def encode_keycode_event(action: int, keycode: int, *, repeat: int = 0, metastat
 
 
 class ScrcpyControlChannel:
-    """Persistent control-only Scrcpy socket (no video/audio encoding, sub-15ms input)."""
+    """Persistent control-only Scrcpy socket (no video/audio encoding, sub-15ms input & clipboard)."""
 
     REMOTE_JAR = "/data/local/tmp/ama-scrcpy-server.jar"
 
@@ -110,15 +188,26 @@ class ScrcpyControlChannel:
     ) -> None:
         self.serial = serial.strip()
         self.server_jar = Path(server_jar) if server_jar else resolve_scrcpy_server_jar()
-        self.server_version = (
-            server_version
-            or os.environ.get("AGENT_MOBILE_SCRCPY_VERSION", "").strip()
-            or "3.1"
-        )
+        self._explicit_version: str | None = (server_version or "").strip() or None
+        self._resolved_version: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
         self._local_port: int | None = None
         self._scid: str | None = None
+
+    @property
+    def server_version(self) -> str:
+        if self._resolved_version is None:
+            self._resolved_version = detect_scrcpy_version(
+                self.server_jar, explicit=self._explicit_version
+            )
+        return self._resolved_version
+
+    @server_version.setter
+    def server_version(self, value: str | None) -> None:
+        cleaned = (value or "").strip() or None
+        self._explicit_version = cleaned
+        self._resolved_version = cleaned
 
     @property
     def is_available(self) -> bool:
@@ -178,11 +267,23 @@ class ScrcpyControlChannel:
             "send_device_meta=false",
             "send_dummy_byte=true",
         ]
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         deadline = time.monotonic() + timeout
         last_err: Exception | None = None
         while time.monotonic() < deadline:
+            rc = self._proc.poll()
+            if rc is not None:
+                err_text = ""
+                if self._proc.stderr is not None:
+                    try:
+                        err_text = (
+                            self._proc.stderr.read(512).decode("utf-8", errors="replace").strip()[:300]
+                        )
+                    except Exception:
+                        err_text = ""
+                self.close()
+                raise RuntimeError(f"scrcpy-server exited early (rc={rc}): {err_text}")
             try:
                 sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
                 sock.settimeout(2.0)
@@ -198,6 +299,48 @@ class ScrcpyControlChannel:
 
         self.close()
         raise RuntimeError(f"Failed to connect to scrcpy control socket: {last_err}")
+
+    def set_clipboard(self, text: str, *, paste: bool = True, sequence: int = 0) -> None:
+        """Set Android device clipboard over Scrcpy control socket and optionally paste immediately."""
+        if self._sock is None:
+            self.connect()
+        assert self._sock is not None
+        self._sock.sendall(encode_set_clipboard_event(text, paste=paste, sequence=sequence))
+        time.sleep(0.05)
+
+    def _recv_exact(self, size: int) -> bytes:
+        assert self._sock is not None
+        buf = b""
+        while len(buf) < size:
+            chunk = self._sock.recv(size - len(buf))
+            if not chunk:
+                raise OSError("scrcpy control socket closed")
+            buf += chunk
+        return buf
+
+    def get_clipboard(self, timeout: float = 1.0) -> str | None:
+        """Read the device text clipboard; returns None when empty, non-text, or unreadable."""
+        if self._sock is None:
+            self.connect()
+        assert self._sock is not None
+        self._sock.sendall(struct.pack(">BB", TYPE_GET_CLIPBOARD, 0))
+        self._sock.settimeout(timeout)
+        try:
+            while True:
+                kind = self._recv_exact(1)[0]
+                if kind == DEVICE_MSG_ACK_CLIPBOARD:
+                    self._recv_exact(8)
+                    continue
+                if kind != DEVICE_MSG_CLIPBOARD:
+                    return None
+                size = struct.unpack(">I", self._recv_exact(4))[0]
+                if size > MAX_CLIPBOARD_BYTES:
+                    return None
+                return self._recv_exact(size).decode("utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            self._sock.settimeout(5.0)
 
     def tap(self, x: int, y: int, screen_width: int, screen_height: int) -> None:
         if self._sock is None:
@@ -250,6 +393,7 @@ class ScrcpyControlChannel:
                 pass
             self._sock = None
         if self._proc is not None:
+            stderr_pipe = self._proc.stderr
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=2.0)
@@ -257,6 +401,11 @@ class ScrcpyControlChannel:
                 try:
                     self._proc.kill()
                 except Exception:
+                    pass
+            if stderr_pipe is not None:
+                try:
+                    stderr_pipe.close()
+                except OSError:
                     pass
             self._proc = None
         if self._local_port is not None:

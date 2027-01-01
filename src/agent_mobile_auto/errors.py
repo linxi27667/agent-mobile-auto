@@ -23,6 +23,17 @@ class ErrorCode(StrEnum):
     ASSERTION_FAILED = "ASSERTION_FAILED"
     TIMEOUT = "TIMEOUT"
     BACKEND_ERROR = "BACKEND_ERROR"
+    USER_BUSY_TIMEOUT = "USER_BUSY_TIMEOUT"
+    USER_TOUCH_ABORT = "USER_TOUCH_ABORT"
+    IN_CALL = "IN_CALL"
+    FOREGROUND_CHANGED = "FOREGROUND_CHANGED"
+    SEND_WINDOW_EXPIRED = "SEND_WINDOW_EXPIRED"
+    BANNER_OBSCURED = "BANNER_OBSCURED"
+    SHARE_EXIT_UNCONFIRMED = "SHARE_EXIT_UNCONFIRMED"
+    DEVICE_IDENTITY_MISMATCH = "DEVICE_IDENTITY_MISMATCH"
+    ATTEMPT_REUSED = "ATTEMPT_REUSED"
+    RISK_SIGNAL = "RISK_SIGNAL"
+    SEARCH_VERIFICATION_FAILED = "SEARCH_VERIFICATION_FAILED"
 
 
 class MobileAutoError(RuntimeError):
@@ -39,12 +50,15 @@ class MobileAutoError(RuntimeError):
         code: ErrorCode | None = None,
         retryable: bool | None = None,
         details: dict[str, Any] | None = None,
+        exit_code: int | None = None,
     ) -> None:
         super().__init__(message)
         if code is not None:
             self.code = code
         if retryable is not None:
             self.retryable = retryable
+        if exit_code is not None:
+            self.exit_code = exit_code
         self.details: dict[str, Any] = details or {}
 
 
@@ -116,3 +130,32 @@ class AssertionFailedError(MobileAutoError):
 
     code = ErrorCode.ASSERTION_FAILED
     retryable = False
+
+
+class PreemptionError(MobileAutoError):
+    """Raised when automation must yield immediately to a live human, active call, or window change."""
+
+    code = ErrorCode.USER_TOUCH_ABORT
+    retryable = False
+    exit_code = 2
+
+
+class SearchVerificationError(MobileAutoError):
+    """Raised when search focus, box echo, collision check, or title verification fails."""
+
+    code = ErrorCode.SEARCH_VERIFICATION_FAILED
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        search_failure: str | None = None,
+        code: ErrorCode | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        merged = dict(details or {})
+        if search_failure:
+            merged["search_failure"] = search_failure
+        super().__init__(message, code=code, details=merged)
+        self.search_failure = search_failure

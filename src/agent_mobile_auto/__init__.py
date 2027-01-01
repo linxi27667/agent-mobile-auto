@@ -1,7 +1,39 @@
 """agent-mobile-auto: AI-native cross-platform mobile automation engine."""
 
 from agent_mobile_auto.assertions import diff_snapshots, evaluate_ui_assertions
+from agent_mobile_auto.backends.android_u2 import parse_audio_mode
+from agent_mobile_auto.backends.scrcpy_control import (
+    detect_scrcpy_version,
+    encode_set_clipboard_event,
+)
 from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
+from agent_mobile_auto.guards import (
+    InteractionGuard,
+    PhaseJournal,
+    ScreenLine,
+    ShareDialogTarget,
+    ShareExitStatus,
+    TargetSpec,
+    abandon_share_sheet,
+    cut_or_unreadable_match,
+    detect_numeric_keypad,
+    guarded_unlock_yield,
+    has_modal_risk_signal,
+    search_result_hits,
+    select_collision_free_short_query,
+    shows_target_name,
+    title_matches_target,
+    truncated_group_hits,
+    verify_search_box_echo,
+    verify_search_focus_transition,
+    verify_share_dialog,
+    verify_share_sheet_exit,
+    verify_short_query_echo,
+    wait_past_notification_banner,
+    wait_top_header_visible,
+    wait_until_device_idle,
+)
+from agent_mobile_auto.lease import canonical_device_id, is_network_device_id
 from agent_mobile_auto.logcat_audit import audit_logcat, audit_logcat_file
 from agent_mobile_auto.protocol import (
     ActionResult,
@@ -26,32 +58,61 @@ from agent_mobile_auto.telephony import (
     send_dtmf,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "ActionResult",
     "Envelope",
     "ErrorInfo",
+    "InteractionGuard",
     "MobileBackend",
     "ObserveMode",
+    "PhaseJournal",
     "Platform",
+    "ScreenLine",
+    "ShareDialogTarget",
+    "ShareExitStatus",
     "SwipeDirection",
+    "TargetSpec",
     "TaskState",
     "__version__",
+    "abandon_share_sheet",
     "adb_files_ls",
     "adb_files_pull",
     "adb_files_push",
     "adb_files_rm",
     "audit_logcat",
     "audit_logcat_file",
+    "canonical_device_id",
     "compile_trace_to_pipeline",
     "compile_trace_to_python",
+    "cut_or_unreadable_match",
+    "detect_numeric_keypad",
+    "detect_scrcpy_version",
     "dial_number",
     "diff_snapshots",
+    "encode_set_clipboard_event",
     "evaluate_ui_assertions",
     "export_workflow",
     "get_call_state",
+    "guarded_unlock_yield",
     "hangup_call",
+    "has_modal_risk_signal",
+    "is_network_device_id",
+    "parse_audio_mode",
     "parse_telephony_registry",
+    "search_result_hits",
+    "select_collision_free_short_query",
     "send_dtmf",
+    "shows_target_name",
+    "title_matches_target",
+    "truncated_group_hits",
+    "verify_search_box_echo",
+    "verify_search_focus_transition",
+    "verify_share_dialog",
+    "verify_share_sheet_exit",
+    "verify_short_query_echo",
+    "wait_past_notification_banner",
+    "wait_top_header_visible",
+    "wait_until_device_idle",
 ]

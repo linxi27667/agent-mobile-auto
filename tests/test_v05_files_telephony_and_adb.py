@@ -49,8 +49,8 @@ def _cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.C
     return subprocess.CompletedProcess(args=["adb"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
-def test_version_is_050() -> None:
-    assert __version__ == "0.5.0"
+def test_version_is_060() -> None:
+    assert __version__ == "0.6.0"
 
 
 # --- 1. Modern adb resolution & mDNS retry ---

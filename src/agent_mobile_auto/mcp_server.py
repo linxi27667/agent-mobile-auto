@@ -26,6 +26,15 @@ from agent_mobile_auto.errors import (
     UnsupportedActionError,
 )
 from agent_mobile_auto.files import adb_files_ls, adb_files_pull, adb_files_push, adb_files_rm
+from agent_mobile_auto.guards import (
+    ScreenLine,
+    TargetSpec,
+    is_share_ui_visible,
+    select_collision_free_short_query,
+    title_matches_target,
+    verify_search_box_echo,
+    verify_short_query_echo,
+)
 from agent_mobile_auto.learnings import (
     AppLearning,
     list_app_learnings,
@@ -261,6 +270,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "stop_on_error": {"type": "boolean", "default": True},
                 "receipt": {"type": "boolean", "default": False},
+                "attempt_id": {"type": "string", "description": "Optional 6-64 char attempt ID echoed back in receipts"},
             },
             "required": ["platform", "device", "steps"],
         },
@@ -386,6 +396,36 @@ TOOLS: list[dict[str, Any]] = [
                 "digit": {"type": "string", "description": "DTMF digit 0-9, *, # (for action='dtmf')"},
             },
             "required": ["action", "device"],
+        },
+    },
+    {
+        "name": "mobile_guard",
+        "description": "Generic reliability guardrails (v0.6): collision-free short search query selection, search-box echo verification, screen title match check, and positive-proof share-sheet exit verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["short_query", "verify_title", "verify_echo", "verify_share_exit"],
+                },
+                "name": {"type": "string"},
+                "is_group": {"type": "boolean", "default": False},
+                "rivals": {"type": "array", "items": {"type": "string"}},
+                "rivals_complete": {"type": "boolean", "default": False},
+                "query": {"type": "string"},
+                "short": {"type": "boolean", "default": False},
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Recognized OCR lines [{text, score, x, y}]",
+                },
+                "target_app": {"type": "string"},
+                "home_package": {"type": "string"},
+                "foreground_package": {"type": "string"},
+                "foreground_activity": {"type": "string"},
+                "outside_activities": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["action"],
         },
     },
 ]
@@ -573,6 +613,77 @@ class MobileMcpServer:
                 raise LeaseError(str(res.get("error") or "device_lease_unavailable"), code=code)
             return self._text_block(Envelope.success(name, res))
 
+        if name == "mobile_guard":
+            act = str(args.get("action") or "").strip().lower()
+            if act == "short_query":
+                spec = TargetSpec(
+                    str(args.get("name") or ""),
+                    is_group=bool(args.get("is_group", False)),
+                    rivals=[str(r) for r in (args.get("rivals") or [])],
+                    rivals_complete=bool(args.get("rivals_complete", False)),
+                )
+                query = select_collision_free_short_query(spec)
+                return self._text_block(
+                    Envelope.success(name, {"short_query": query, "fallback_full": query is None})
+                )
+            if act == "verify_title":
+                raw_lines = args.get("lines")
+                if not isinstance(raw_lines, list):
+                    raise InvalidArgsError("mobile_guard verify_title requires 'lines' array")
+                spec = TargetSpec(
+                    str(args.get("name") or ""),
+                    is_group=bool(args.get("is_group", False)),
+                    rivals=[str(r) for r in (args.get("rivals") or [])],
+                    rivals_complete=bool(args.get("rivals_complete", False)),
+                )
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                return self._text_block(
+                    Envelope.success(name, {"matched": title_matches_target(lines, spec)})
+                )
+            if act == "verify_echo":
+                raw_lines = args.get("lines")
+                if not isinstance(raw_lines, list):
+                    raise InvalidArgsError("mobile_guard verify_echo requires 'lines' array")
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                q = str(args.get("query") or "")
+                is_short = bool(args.get("short", False))
+                matched = (
+                    verify_short_query_echo(lines, q)
+                    if is_short
+                    else verify_search_box_echo(lines, q)
+                )
+                return self._text_block(
+                    Envelope.success(name, {"matched": matched, "short": is_short})
+                )
+            if act == "verify_share_exit":
+                raw_lines = args.get("lines")
+                if not isinstance(raw_lines, list):
+                    raise InvalidArgsError("mobile_guard verify_share_exit requires 'lines' array")
+                lines = [ScreenLine.from_dict(item) for item in raw_lines]
+                fg_pkg = str(args.get("foreground_package") or "")
+                fg_act = str(args.get("foreground_activity") or "")
+                home_pkg = str(args.get("home_package") or "")
+                target_app = str(args.get("target_app") or "")
+                outside_acts = [str(a) for a in (args.get("outside_activities") or [])]
+                outside = (bool(home_pkg) and fg_pkg == home_pkg) or (
+                    bool(target_app)
+                    and fg_pkg == target_app
+                    and any(fg_act.endswith(suffix) for suffix in outside_acts)
+                )
+                sharing = is_share_ui_visible(lines)
+                exited = bool(lines) and not sharing and outside
+                return self._text_block(
+                    Envelope.success(
+                        name,
+                        {
+                            "exited": exited,
+                            "outside_foreground": outside,
+                            "share_ui_visible": sharing,
+                        },
+                    )
+                )
+            raise InvalidArgsError(f"Unsupported mobile_guard action {act!r}")
+
         if name == "mobile_audit_logcat":
             pkg = str(args["package"]).strip() if args.get("package") else None
             fail_strict = not bool(args.get("allow_strict_mode", False))
@@ -616,20 +727,21 @@ class MobileMcpServer:
                 interactive_only=bool(args.get("interactive_only", False)),
             )
             save_tracker(state_path, adapter.tracker)
-            return self._text_block(
-                Envelope.success(
-                    name,
-                    {
-                        "snapshot_id": snap.snapshot_id,
-                        "generation": snap.generation,
-                        "foreground_app": snap.foreground_app,
-                        "orientation": snap.orientation,
-                        "screen_size": list(snap.screen_size),
-                        "element_count": len(snap.elements),
-                        "rendered": rendered,
-                    },
+            obs_payload: dict[str, Any] = {
+                "snapshot_id": snap.snapshot_id,
+                "generation": snap.generation,
+                "foreground_app": snap.foreground_app,
+                "orientation": snap.orientation,
+                "screen_size": list(snap.screen_size),
+                "element_count": len(snap.elements),
+                "rendered": rendered,
+            }
+            if getattr(adapter, "last_observe_degraded", False):
+                obs_payload["degraded"] = True
+                obs_payload["degraded_reason"] = str(
+                    getattr(adapter, "last_observe_degraded_reason", "")
                 )
-            )
+            return self._text_block(Envelope.success(name, obs_payload))
 
         if name == "mobile_find":
             if args.get("locator") and is_semantic_locator(str(args["locator"])):
@@ -800,6 +912,7 @@ class MobileMcpServer:
                     args["steps"],
                     stop_on_error=bool(args.get("stop_on_error", True)),
                     receipt=bool(args.get("receipt", False)),
+                    attempt_id=args.get("attempt_id"),
                 )
             elif name == "mobile_exec":
                 data = run_code(adapter, str(args["code"]))

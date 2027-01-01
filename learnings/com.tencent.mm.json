@@ -9,6 +9,7 @@
   "notes": [
     "WeChat hides its UiAutomation hierarchy on Android 14+/OEM ROMs; use screenshot/vision grounding + normalized relative coordinates.",
     "Use ADB socket input fallback for tap/swipe and clipboard + KEYCODE_PASTE (279) for Unicode/CJK text.",
+    "During active voice/video calls (MODE_IN_COMMUNICATION) where UiAutomation stalls, agent-mobile-auto auto-degrades to ADB screencap + ADB/scrcpy tap/swipe + scrcpy TYPE_SET_CLIPBOARD paste without interrupting the call or switching system IME.",
     "Always visually verify the chat header before sending messages."
   ],
   "locators": {},

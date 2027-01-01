@@ -12,6 +12,29 @@ from agent_mobile_auto.backends.scrcpy_control import ScrcpyControlChannel
 from agent_mobile_auto.paths import ensure_adbutils_adb_path, resolve_adb_exe
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+EMPTY_HIERARCHY_XML = (
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\" />"
+)
+ACTIVE_CALL_AUDIO_MODES = frozenset(
+    {"MODE_IN_COMMUNICATION", "MODE_IN_CALL", "MODE_RINGTONE", "MODE_CALL_SCREENING"}
+)
+_RE_AUDIO_MODE_OWNER = re.compile(r"mAudioModeOwner\s*:.*?\bmMode=(MODE_[A-Z_]+)")
+_RE_AUDIO_MODE_FALLBACK = re.compile(r"(?:^\s*Mode:\s*|\bmMode=)(MODE_[A-Z_]+)", re.MULTILINE)
+_RE_WM_OVERRIDE = re.compile(r"Override size:\s*(\d+)x(\d+)")
+_RE_WM_PHYSICAL = re.compile(r"Physical size:\s*(\d+)x(\d+)")
+
+
+def parse_audio_mode(raw: str) -> str:
+    """Parse live Android audio mode from ``dumpsys audio`` without matching historical setMode logs."""
+    if not raw:
+        return ""
+    m = _RE_AUDIO_MODE_OWNER.search(raw)
+    if m:
+        return m.group(1)
+    m = _RE_AUDIO_MODE_FALLBACK.search(raw)
+    if m:
+        return m.group(1)
+    return ""
 
 _KEY_MAP = {
     "enter": "enter",
@@ -50,12 +73,55 @@ class AndroidU2Backend:
         self._cached_ime_installed: bool | None = None
         self._prefer_adb_input: bool = False
         self._prefer_adb_screenshot: bool = False
+        self._a11y_degraded: bool = False
+        self._a11y_degraded_reason: str = ""
+        self.last_type_method: str = ""
         self._cached_screen_size: tuple[int, int] | None = None
         self._scrcpy: ScrcpyControlChannel | None = ScrcpyControlChannel(self.serial)
         self._scrcpy_failed: bool = False
         self._prefer_scrcpy_input: bool = (
             os.environ.get("AGENT_MOBILE_PREFER_SCRCPY_INPUT", "").strip().lower() in {"1", "true", "yes"}
         )
+
+    def enter_call_safe_mode(self, reason: str) -> None:
+        """Switch session to ADB/Scrcpy-only controls when UiAutomation stalls or call is active."""
+        self._a11y_degraded = True
+        self._a11y_degraded_reason = reason
+        self._prefer_adb_input = True
+        self._prefer_adb_screenshot = True
+
+    def clear_call_safe_mode_if_recovered(self) -> None:
+        """Automatically recover normal UiAutomation observation once an active call ends."""
+        if self._a11y_degraded_reason.startswith("active_call:"):
+            self._a11y_degraded = False
+            self._a11y_degraded_reason = ""
+
+    def get_audio_mode(self, timeout: float = 3.0) -> str:
+        if self.device is None:
+            return ""
+        try:
+            out = self.shell("dumpsys audio | grep -m1 -E 'mAudioModeOwner|AudioMode'", timeout=timeout)
+            return parse_audio_mode(out)
+        except Exception:
+            return ""
+
+    def is_call_active(self) -> tuple[bool, str]:
+        mode = self.get_audio_mode()
+        return (mode in ACTIVE_CALL_AUDIO_MODES, mode)
+
+    def adb_screen_size(self) -> tuple[int, int] | None:
+        try:
+            out = self._adb_shell(["wm", "size"], timeout=min(self.command_timeout, 5.0))
+        except Exception:
+            return None
+        m = _RE_WM_OVERRIDE.search(out) or _RE_WM_PHYSICAL.search(out)
+        if not m:
+            return None
+        w, h = int(m.group(1)), int(m.group(2))
+        if w > 0 and h > 0:
+            self._cached_screen_size = (w, h)
+            return (w, h)
+        return None
 
     def shell(self, cmdargs: str | list[str], timeout: float | None = None) -> str:
         eff_timeout = self.command_timeout if timeout is None else float(timeout)
@@ -75,7 +141,33 @@ class AndroidU2Backend:
         self,
         compressed: bool = True,
         wait_idle_timeout: float | None = None,
+        http_timeout: float | None = None,
     ) -> str:
+        if http_timeout is not None and callable(getattr(self.device, "jsonrpc_call", None)):
+            bounded_timeout = float(http_timeout)
+            cfg_timeout = min(5.0, bounded_timeout)
+            if wait_idle_timeout is not None:
+                target_ms = int(wait_idle_timeout * 1000)
+                if self._configured_wait_idle_ms != target_ms:
+                    try:
+                        cfg = self.device.jsonrpc_call("getConfigurator", (), timeout=cfg_timeout)
+                        cfg["waitForIdleTimeout"] = target_ms
+                        self.device.jsonrpc_call("setConfigurator", (cfg,), timeout=cfg_timeout)
+                        self._configured_wait_idle_ms = target_ms
+                        self.last_configurator_status = f"set:{target_ms}ms"
+                    except Exception as exc:
+                        self.last_configurator_status = f"unsupported:{type(exc).__name__}:{exc}"
+            settings = getattr(self.device, "settings", None) or {}
+            max_depth = int(settings.get("max_depth") or 50)
+            content = self.device.jsonrpc_call(
+                "dumpWindowHierarchy",
+                (compressed, max_depth),
+                timeout=bounded_timeout,
+            )
+            if not content:
+                return EMPTY_HIERARCHY_XML
+            return str(content)
+
         if wait_idle_timeout is not None:
             target_ms = int(wait_idle_timeout * 1000)
             if self._configured_wait_idle_ms != target_ms:
@@ -90,7 +182,16 @@ class AndroidU2Backend:
         return str(self.device.dump_hierarchy(compressed=compressed))
 
     def screenshot_bytes(self) -> bytes:
-        if not self._prefer_adb_screenshot:
+        if (
+            not self._prefer_adb_screenshot
+            and not self._a11y_degraded
+            and callable(getattr(self.device, "jsonrpc_call", None))
+        ):
+            call_active, mode = self.is_call_active()
+            if call_active:
+                self.enter_call_safe_mode(f"active_call:{mode}")
+
+        if not self._prefer_adb_screenshot and not self._a11y_degraded:
             try:
                 img = self.device.screenshot(format="pillow")
                 buf = io.BytesIO()
@@ -146,11 +247,21 @@ class AndroidU2Backend:
     def _screen_size(self) -> tuple[int, int]:
         if self._cached_screen_size is not None:
             return self._cached_screen_size
-        info = self.info()
-        w = int(info.get("displayWidth") or 1080)
-        h = int(info.get("displayHeight") or 2400)
-        self._cached_screen_size = (w, h)
-        return self._cached_screen_size
+        if self._a11y_degraded:
+            adb_sz = self.adb_screen_size()
+            if adb_sz is not None:
+                return adb_sz
+        try:
+            info = self.info()
+            w = int(info.get("displayWidth") or 1080)
+            h = int(info.get("displayHeight") or 2400)
+            self._cached_screen_size = (w, h)
+            return self._cached_screen_size
+        except Exception:
+            adb_sz = self.adb_screen_size()
+            if adb_sz is not None:
+                return adb_sz
+            return (1080, 2400)
 
     def _try_scrcpy_tap(self, x: int, y: int) -> bool:
         if self._scrcpy_failed or self._scrcpy is None or not self._scrcpy.is_available:
@@ -237,6 +348,20 @@ class AndroidU2Backend:
         if restored != orig_ime:
             raise RuntimeError(f"Failed to restore IME: expected {orig_ime!r}, got {restored!r}")
 
+    def _try_scrcpy_paste(self, text: str, *, clear: bool = False) -> bool:
+        if self._scrcpy_failed or self._scrcpy is None or not self._scrcpy.is_available:
+            return False
+        try:
+            if clear:
+                self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
+                self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
+            self._scrcpy.set_clipboard(text, paste=True)
+            return True
+        except Exception:
+            self._scrcpy_failed = True
+            self._scrcpy.close()
+            return False
+
     def _type_via_focused_or_clipboard(
         self,
         text: str,
@@ -244,8 +369,16 @@ class AndroidU2Backend:
         *,
         prefer_clipboard: bool,
     ) -> tuple[bool, Exception | None]:
-        # Native UiAutomation focused set_text (skipped when clipboard fast path is preferred)
-        if not prefer_clipboard and not self._prefer_adb_input:
+        call_safe = bool(
+            prefer_clipboard
+            or self._prefer_adb_input
+            or getattr(self, "_a11y_degraded", False)
+            or self._prefer_scrcpy_input
+        )
+        tried_scrcpy = False
+
+        # Native UiAutomation focused set_text (skipped when clipboard/call-safe path is preferred)
+        if not call_safe:
             try:
                 focused = self.device(focused=True)
                 if focused.exists:
@@ -255,11 +388,21 @@ class AndroidU2Backend:
                         except Exception:
                             pass
                     focused.set_text(text)
+                    self.last_type_method = "u2_focused"
                     return True, None
             except Exception:
-                pass
+                self.enter_call_safe_mode("uiautomator_type_error")
+                call_safe = True
+
+        # Pure-control Scrcpy clipboard paste (no IME switch, no UiAutomation dependency)
+        if call_safe:
+            tried_scrcpy = True
+            if self._try_scrcpy_paste(text, clear=clear):
+                self.last_type_method = "scrcpy_clipboard"
+                return True, None
 
         # Clipboard + KEYCODE_PASTE (279) — does not switch system IME
+        clip_exc: Exception | None = None
         set_clip = getattr(self.device, "set_clipboard", None)
         if callable(set_clip):
             try:
@@ -268,10 +411,15 @@ class AndroidU2Backend:
                     self._adb_shell(["input", "keyevent", "KEYCODE_MOVE_END"])
                     self._adb_shell(["input", "keyevent", *(["KEYCODE_DEL"] * 24)])
                 self._adb_shell(["input", "keyevent", "279"])
+                self.last_type_method = "u2_clipboard"
                 return True, None
-            except Exception as clip_exc:
-                return False, clip_exc
-        return False, None
+            except Exception as exc:
+                clip_exc = exc
+
+        if not tried_scrcpy and self._try_scrcpy_paste(text, clear=clear):
+            self.last_type_method = "scrcpy_clipboard"
+            return True, None
+        return False, clip_exc
 
     def type_text(
         self,
@@ -282,16 +430,19 @@ class AndroidU2Backend:
         prefer_clipboard: bool = False,
         prefer_native_set_text: bool = False,
     ) -> None:
-        """Type Unicode/CJK text safely via 3-tier fallback while preserving user's IME.
+        """Type Unicode/CJK text safely via multi-tier fallback while preserving user's IME.
 
-        When ``prefer_native_set_text=True``, skips IME queries/switching and goes straight
-        to UiAutomation ``focused.set_text`` with clipboard paste fallback.
-
-        Tier 1: Installed AdbKeyboard IME (if already present).
-        Tier 2: Native UiAutomation focused.set_text (avoids OEM APK install blockers).
-        Tier 3: Device clipboard + KEYCODE_PASTE (279) — works even in apps that hide
-                their accessibility tree (e.g. WeChat, Flutter, Canvas/Games).
+        When ``prefer_native_set_text=True`` or an active call is detected, skips IME queries and
+        uses Scrcpy pure-control clipboard paste / UiAutomation ``focused.set_text`` / u2 clipboard.
         """
+        self.last_type_method = ""
+        if callable(getattr(self.device, "jsonrpc_call", None)):
+            call_active, mode = self.is_call_active()
+            if call_active:
+                self.enter_call_safe_mode(f"active_call:{mode}")
+                prefer_clipboard = True
+                prefer_native_set_text = True
+
         if prefer_native_set_text:
             ok, clip_exc = self._type_via_focused_or_clipboard(
                 text, clear, prefer_clipboard=prefer_clipboard
@@ -315,6 +466,7 @@ class AndroidU2Backend:
             primary_exc: BaseException | None = None
             try:
                 self.device.send_keys(text, clear=clear)
+                self.last_type_method = "u2_send_keys"
                 return
             except BaseException as exc:
                 primary_exc = exc
@@ -343,6 +495,7 @@ class AndroidU2Backend:
         try:
             self._cached_ime_installed = None
             self.device.send_keys(text, clear=clear)
+            self.last_type_method = "u2_send_keys"
         except BaseException as exc:
             primary_exc_2 = exc
             raise
@@ -479,12 +632,16 @@ class AndroidU2Backend:
         self._cached_ime_installed = None
         self._prefer_adb_input = False
         self._prefer_adb_screenshot = False
+        self._a11y_degraded = False
+        self._a11y_degraded_reason = ""
+        self.last_type_method = ""
         self._cached_screen_size = None
         self._scrcpy_failed = False
 
     def health_check(self) -> dict[str, Any]:
         info = self.info()
         fg = self.foreground_app()
+        call_active, audio_mode = self.is_call_active()
         return {
             "ok": True,
             "backend": "u2",
@@ -493,6 +650,10 @@ class AndroidU2Backend:
             "sdk_int": info.get("sdkInt"),
             "foreground_package": fg.get("package"),
             "default_ime": self.get_default_ime(),
+            "audio_mode": audio_mode,
+            "call_active": call_active,
+            "a11y_degraded": self._a11y_degraded,
+            "scrcpy_available": bool(self._scrcpy is not None and self._scrcpy.is_available),
         }
 
     def close(self) -> None:

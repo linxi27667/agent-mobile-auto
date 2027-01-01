@@ -36,6 +36,9 @@ from agent_mobile_auto.snapshot import (
 from agent_mobile_auto.som import ImageFormat, compare_frames, render_som_overlay
 
 AndroidDriverMode = Literal["u2", "adb"]
+_EMPTY_HIERARCHY_XML = (
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\" />"
+)
 
 
 def _is_uncertain_error(exc: BaseException) -> bool:
@@ -350,6 +353,10 @@ class AndroidAdapter(_BaseAdapter):
         self.verify_before_tap = bool(verify_before_tap)
         self._cached_screen_size: tuple[int, int] | None = None
         self._prefer_native_set_text: bool = False
+        self._prefer_clipboard_input: bool = False
+        self._accessibility_shielded: bool = False
+        self.last_observe_degraded: bool = False
+        self.last_observe_degraded_reason: str = ""
         self._last_observe_mono: float = 0.0
         if tracker is not None:
             if (
@@ -375,6 +382,10 @@ class AndroidAdapter(_BaseAdapter):
             self._drv.reconnect()
             self._cached_screen_size = None
             self._prefer_native_set_text = False
+            self._prefer_clipboard_input = False
+            self._accessibility_shielded = False
+            self.last_observe_degraded = False
+            self.last_observe_degraded_reason = ""
             self._last_observe_mono = 0.0
             self.tracker.bump_generation("reconnect")
 
@@ -412,6 +423,8 @@ class AndroidAdapter(_BaseAdapter):
             return
         learning = load_app_learning(package)
         self._prefer_native_set_text = False
+        self._prefer_clipboard_input = False
+        self._accessibility_shielded = False
         if learning is None:
             return
         if learning.prefer_adb_input and hasattr(drv, "_prefer_adb_input"):
@@ -419,6 +432,8 @@ class AndroidAdapter(_BaseAdapter):
         if learning.prefer_adb_screenshot and hasattr(drv, "_prefer_adb_screenshot"):
             drv._prefer_adb_screenshot = True
         self._prefer_native_set_text = bool(getattr(learning, "prefer_native_set_text", False))
+        self._prefer_clipboard_input = bool(getattr(learning, "prefer_clipboard_input", False))
+        self._accessibility_shielded = bool(getattr(learning, "accessibility_shielded", False))
 
     def observe(
         self,
@@ -427,20 +442,65 @@ class AndroidAdapter(_BaseAdapter):
         interactive_only: bool = False,
     ) -> tuple[UISnapshot, str]:
         drv = self._require_driver()
+        call_active = False
+        audio_mode = ""
+        if hasattr(drv, "is_call_active"):
+            call_active, audio_mode = drv.is_call_active()
+            if call_active and hasattr(drv, "enter_call_safe_mode"):
+                drv.enter_call_safe_mode(f"active_call:{audio_mode}")
+            elif not call_active and hasattr(drv, "clear_call_safe_mode_if_recovered"):
+                drv.clear_call_safe_mode_if_recovered()
+
         fg = self.get_foreground_app()
         if self._cached_screen_size is not None and self._cached_screen_size != (0, 0) and fg:
             w, h = self._cached_screen_size
+        elif call_active and hasattr(drv, "adb_screen_size"):
+            adb_sz = drv.adb_screen_size()
+            w, h = adb_sz if adb_sz is not None else (1080, 2400)
         else:
-            info = drv.info()
-            w = int(info.get("displayWidth") or 1080)
-            h = int(info.get("displayHeight") or 2400)
-            if w > 0 and h > 0:
-                self._cached_screen_size = (w, h)
-            if not fg:
-                fg = str(info.get("currentPackageName") or "")
+            try:
+                info = drv.info()
+                w = int(info.get("displayWidth") or 1080)
+                h = int(info.get("displayHeight") or 2400)
+                if w > 0 and h > 0:
+                    self._cached_screen_size = (w, h)
+                if not fg:
+                    fg = str(info.get("currentPackageName") or "")
+            except Exception:
+                adb_sz = drv.adb_screen_size() if hasattr(drv, "adb_screen_size") else None
+                w, h = adb_sz if adb_sz is not None else (1080, 2400)
         orientation = "landscape" if w > h else "portrait"
         self._apply_app_learning(fg)
-        xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
+
+        degraded_reason = ""
+        if call_active and self._accessibility_shielded:
+            xml = _EMPTY_HIERARCHY_XML
+            degraded_reason = f"active_call:{audio_mode}"
+        else:
+            dump_timeout = 6.0 if call_active else min(self.command_timeout, 15.0)
+            try:
+                try:
+                    xml = drv.dump_hierarchy(
+                        compressed=True,
+                        wait_idle_timeout=0.0,
+                        http_timeout=dump_timeout,
+                    )
+                except TypeError:
+                    xml = drv.dump_hierarchy(compressed=True, wait_idle_timeout=0.0)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if _is_uncertain_error(exc) or any(
+                    tok in msg for tok in ("uiautomator", "timeout", "timed out", "http")
+                ):
+                    if hasattr(drv, "enter_call_safe_mode"):
+                        drv.enter_call_safe_mode("uiautomator_timeout")
+                    xml = _EMPTY_HIERARCHY_XML
+                    degraded_reason = (
+                        f"active_call:{audio_mode}" if call_active else "uiautomator_timeout"
+                    )
+                else:
+                    raise
+
         epoch = read_device_epoch(self.platform, self.device_id, lock_dir=self.lock_dir)
         snap, rendered = self.tracker.capture(
             xml,
@@ -451,6 +511,15 @@ class AndroidAdapter(_BaseAdapter):
             mode=mode,
             interactive_only=interactive_only,
         )
+        self.last_observe_degraded = bool(degraded_reason)
+        self.last_observe_degraded_reason = degraded_reason
+        if degraded_reason:
+            banner = (
+                f"[DEGRADED:{degraded_reason}] UI tree unavailable; session switched to ADB screencap + "
+                "ADB/scrcpy tap/swipe + scrcpy clipboard paste (IME preserved). "
+                "Use mobile_screenshot + tap_xy/tap_rel + mobile_type."
+            )
+            rendered = f"{banner}\n{rendered}" if rendered else banner
         self._last_observe_mono = time.monotonic()
         return snap, rendered
 
@@ -659,33 +728,44 @@ class AndroidAdapter(_BaseAdapter):
         prefer_native_set_text: bool | None = None,
     ) -> ActionResult:
         drv = self._require_driver()
-        # If the latest snapshot had 0 elements (accessibility-shielded app), go straight to clipboard tier
+        if hasattr(drv, "is_call_active"):
+            call_active, audio_mode = drv.is_call_active()
+            if call_active and hasattr(drv, "enter_call_safe_mode"):
+                drv.enter_call_safe_mode(f"active_call:{audio_mode}")
+        # If the latest snapshot had 0 elements (accessibility-shielded app) or a11y is degraded,
+        # prefer pure-control scrcpy / clipboard paste directly.
         empty_tree = bool(self.tracker.latest is not None and not self.tracker.latest.elements)
+        drv_degraded = bool(getattr(drv, "_a11y_degraded", False))
+        use_clipboard = empty_tree or self._prefer_clipboard_input or drv_degraded
         use_native = (
             self._prefer_native_set_text
             if prefer_native_set_text is None
             else bool(prefer_native_set_text)
-        )
+        ) or drv_degraded
 
         def _do_type() -> None:
             try:
                 drv.type_text(
                     text,
                     clear=clear,
-                    prefer_clipboard=empty_tree,
+                    prefer_clipboard=use_clipboard,
                     prefer_native_set_text=use_native,
                 )
             except TypeError:
                 try:
-                    drv.type_text(text, clear=clear, prefer_clipboard=empty_tree)
+                    drv.type_text(text, clear=clear, prefer_clipboard=use_clipboard)
                 except TypeError:
                     drv.type_text(text, clear=clear)
 
-        return self._run_mutating(
+        res = self._run_mutating(
             "type_text",
             _do_type,
             {"len": len(text), "clear": clear},
         )
+        method = str(getattr(drv, "last_type_method", "") or "")
+        if res.ok and method:
+            res.detail["method"] = method
+        return res
 
     def press_key(self, key: str) -> ActionResult:
         return self._run_mutating(
@@ -764,6 +844,10 @@ class AndroidAdapter(_BaseAdapter):
             self._drv = None
         self._cached_screen_size = None
         self._prefer_native_set_text = False
+        self._prefer_clipboard_input = False
+        self._accessibility_shielded = False
+        self.last_observe_degraded = False
+        self.last_observe_degraded_reason = ""
         self._last_observe_mono = 0.0
 
 

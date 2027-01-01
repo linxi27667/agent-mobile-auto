@@ -325,21 +325,24 @@ class MobileDaemon:
                     interactive_only=bool(params.get("interactive_only", False)),
                 )
                 save_tracker(state_path, adapter.tracker)
+                obs_data: dict[str, Any] = {
+                    "snapshot_id": snap.snapshot_id,
+                    "generation": snap.generation,
+                    "lease_epoch": snap.lease_epoch,
+                    "foreground_app": snap.foreground_app,
+                    "orientation": snap.orientation,
+                    "screen_size": list(snap.screen_size),
+                    "element_count": len(snap.elements),
+                    "rendered": rendered,
+                    "via_daemon": True,
+                }
+                if getattr(adapter, "last_observe_degraded", False):
+                    obs_data["degraded"] = True
+                    obs_data["degraded_reason"] = str(
+                        getattr(adapter, "last_observe_degraded_reason", "")
+                    )
                 return (
-                    Envelope.success(
-                        "observe",
-                        {
-                            "snapshot_id": snap.snapshot_id,
-                            "generation": snap.generation,
-                            "lease_epoch": snap.lease_epoch,
-                            "foreground_app": snap.foreground_app,
-                            "orientation": snap.orientation,
-                            "screen_size": list(snap.screen_size),
-                            "element_count": len(snap.elements),
-                            "rendered": rendered,
-                            "via_daemon": True,
-                        },
-                    ),
+                    Envelope.success("observe", obs_data),
                     0,
                 )
 
@@ -508,6 +511,7 @@ class MobileDaemon:
                         params["steps"],
                         stop_on_error=bool(params.get("stop_on_error", True)),
                         receipt=bool(params.get("receipt", False)),
+                        attempt_id=params.get("attempt_id"),
                     )
                     res_dict["via_daemon"] = True
                     save_tracker(state_path, adapter.tracker)

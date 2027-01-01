@@ -5,12 +5,13 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +27,63 @@ if sys.platform == "win32":
 LeaseMode = Literal["auto", "manual"]
 DEFAULT_HEARTBEAT_INTERVAL = 10.0
 DEFAULT_STALE_SECONDS = 60.0
+
+_NETWORK_ID_RE = re.compile(r"(:\d{1,5}$)|(\._adb(-tls-connect)?\._tcp)", re.IGNORECASE)
+_IDENTITY_TTL_SECONDS = 30.0
+_IDENTITY_CACHE: dict[str, tuple[float, str]] = {}
+_IDENTITY_LOCK = threading.Lock()
+
+
+def clear_identity_cache() -> None:
+    """Clear cached hardware serial mappings (useful in tests or after USB/Wi-Fi switches)."""
+    with _IDENTITY_LOCK:
+        _IDENTITY_CACHE.clear()
+
+
+def _query_hardware_serial(device_id: str) -> str | None:
+    """Read ``ro.serialno`` through one explicit connection; returns None when unreachable."""
+    try:
+        res = subprocess.run(
+            [resolve_adb_exe(), "-s", device_id, "shell", "getprop ro.serialno"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = (res.stdout or "").strip()
+    return value if res.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_.-]{4,64}", value) else None
+
+
+def is_network_device_id(platform: str, device_id: str) -> bool:
+    """Return True when an Android device ID is a network/mDNS endpoint rather than a hardware serial."""
+    return platform.strip().lower() == "android" and bool(_NETWORK_ID_RE.search(device_id.strip()))
+
+
+def canonical_device_id(platform: str, device_id: str) -> str | None:
+    """Map USB / LAN / VPN endpoints of one Android phone to its hardware serial.
+
+    USB serials and non-Android IDs are returned directly without invoking ADB. Network endpoints
+    resolve ``ro.serialno`` with a 30s cache and return ``None`` when unreachable so mutating
+    callers can fail closed instead of splitting locks across endpoints.
+    """
+    clean = device_id.strip()
+    if not clean:
+        return None
+    if not is_network_device_id(platform, clean):
+        return clean
+    now = time.monotonic()
+    with _IDENTITY_LOCK:
+        cached = _IDENTITY_CACHE.get(clean)
+        if cached is not None and now - cached[0] < _IDENTITY_TTL_SECONDS:
+            return cached[1]
+    serial = _query_hardware_serial(clean)
+    if serial is not None:
+        with _IDENTITY_LOCK:
+            _IDENTITY_CACHE[clean] = (time.monotonic(), serial)
+    return serial
 
 
 def _iso_from_epoch(epoch: float) -> str:
@@ -187,6 +245,8 @@ class DeviceLease:
         stale_seconds: float = DEFAULT_STALE_SECONDS,
         pid_checker: Callable[[int], bool] = pid_exists,
         clock: Callable[[], float] = time.time,
+        aliases: Iterable[str] = (),
+        canonicalize: bool = False,
     ) -> None:
         self.platform = platform.strip().lower()
         self.device_id = device_id.strip()
@@ -198,10 +258,31 @@ class DeviceLease:
         self._pid_checker = pid_checker
         self._clock = clock
 
-        key = safe_device_key(self.platform, self.device_id)
+        lock_id = self.device_id
+        if canonicalize and is_network_device_id(self.platform, self.device_id):
+            resolved = canonical_device_id(self.platform, self.device_id)
+            if resolved is None:
+                raise LeaseError(
+                    f"Cannot verify hardware serial for network device {self.platform}:{self.device_id}"
+                )
+            lock_id = resolved
+        self.lock_identity = lock_id
+        key = safe_device_key(self.platform, lock_id)
         self.lock_path = self.lock_dir / f"{key}.lock"
         self.lease_path = self.lock_dir / f"{key}.lease.json"
         self._filelock = FileLock(str(self.lock_path))
+        legacy_keys = sorted(
+            {
+                safe_device_key(self.platform, alias.strip())
+                for alias in (self.device_id, *aliases)
+                if alias and alias.strip()
+            }
+            - {key}
+        )
+        self._legacy: list[tuple[FileLock, Path]] = [
+            (FileLock(str(self.lock_dir / f"{k}.lock")), self.lock_dir / f"{k}.lease.json")
+            for k in legacy_keys
+        ]
         self._held = False
         self._stop_hb = threading.Event()
         self._hb_thread: threading.Thread | None = None
@@ -235,8 +316,12 @@ class DeviceLease:
             "lease": meta,
         }
 
-    def acquire(self, timeout: float = 0.5) -> dict[str, Any]:
-        """Acquire exclusive device ownership unless held or locked in manual takeover mode."""
+    def acquire(self, timeout: float = 0.5, *, reclaim_owner: str | None = None) -> dict[str, Any]:
+        """Acquire exclusive device ownership unless held or locked in manual takeover mode.
+
+        When ``reclaim_owner`` is specified and matches the dead owner of an ``auto`` lease,
+        the stale grace window can be bypassed safely (still rejected if PID is alive or mode is manual).
+        """
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         try:
             self._filelock.acquire(timeout=timeout)
@@ -252,6 +337,7 @@ class DeviceLease:
             ) from exc
 
         try:
+            self._acquire_legacy(timeout)
             existing = _read_json_file(self.lease_path)
             now = self._clock()
             if existing is not None:
@@ -271,7 +357,7 @@ class DeviceLease:
                     raise LeaseError(
                         f"Device {self.platform}:{self.device_id} already leased by live pid={pid} (owner={owner})"
                     )
-                if age <= self.stale_seconds:
+                if age <= self.stale_seconds and not (reclaim_owner and owner == reclaim_owner):
                     raise LeaseError(
                         f"Device {self.platform}:{self.device_id} lease from dead pid={pid} still in grace window "
                         f"({age:.1f}s <= {self.stale_seconds:.1f}s)"
@@ -295,9 +381,39 @@ class DeviceLease:
             self._start_heartbeat()
             return dict(meta)
         except Exception:
+            self._release_legacy()
             if self._filelock.is_locked:
                 self._filelock.release()
             raise
+
+    def _acquire_legacy(self, timeout: float) -> None:
+        for lock, lease_path in self._legacy:
+            try:
+                lock.acquire(timeout=timeout)
+            except Timeout as exc:
+                raise LeaseError(
+                    f"Device {self.platform} lock busy under an address-based alias key"
+                ) from exc
+            meta = _read_json_file(lease_path)
+            if not meta:
+                continue
+            if meta.get("mode") == "manual":
+                raise ManualTakeoverError(
+                    f"Device {self.platform} is in manual takeover mode under an address-based alias key"
+                )
+            hb_epoch = float(meta.get("heartbeat_epoch") or _epoch_from_iso(meta.get("heartbeat_at")))
+            if (
+                self._pid_checker(int(meta.get("pid") or 0))
+                or self._clock() - hb_epoch <= self.stale_seconds
+            ):
+                raise LeaseError(
+                    f"Device {self.platform} already leased under an address-based alias key"
+                )
+
+    def _release_legacy(self) -> None:
+        for lock, _ in self._legacy:
+            if lock.is_locked:
+                lock.release()
 
     def invalidate_snapshots(self, reason: str) -> None:
         """Advance the device epoch while this lease owns the device lock."""
@@ -353,6 +469,7 @@ class DeviceLease:
                 self._held = False
                 self._meta = None
 
+        self._release_legacy()
         if self._filelock.is_locked:
             self._filelock.release()
 
